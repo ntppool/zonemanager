@@ -1,4 +1,4 @@
--- name: GetZones :one
+-- name: GetZones :many
 SELECT * FROM zones;
 
 -- name: GetSystemSetting :one
