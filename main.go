@@ -24,5 +24,5 @@ package main
 import "go.ntppool.org/zonemanager/cmd"
 
 func main() {
-  cmd.Execute()
+	cmd.Execute()
 }

@@ -2,4 +2,4 @@
 SELECT * FROM zones;
 
 -- name: GetSystemSetting :one
-select value from system_settings where `key` = ?
+select value from system_settings where key = $1;

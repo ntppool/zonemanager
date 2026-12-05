@@ -1,21 +1,15 @@
 package cmd
 
 import (
-	"github.com/spf13/cobra"
+	"context"
+
 	"golang.org/x/exp/slog"
 )
 
-func analyzeCmd() *cobra.Command {
+// AnalyzeCmd analyzes traffic and zones.
+type AnalyzeCmd struct{}
 
-	return &cobra.Command{
-		Use:   "analyze",
-		Short: "Analyze traffic and zones",
-		Long:  ``,
-		Run: func(cmd *cobra.Command, args []string) {
-
-			slog.Info("analyze")
-
-		},
-	}
-
+func (c *AnalyzeCmd) Run(ctx context.Context) error {
+	slog.InfoContext(ctx, "analyze")
+	return nil
 }

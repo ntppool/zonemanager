@@ -2,8 +2,12 @@ generate: sqlc
 	go generate ./...
 
 sqlc:
-	sqlc compile
-	sqlc generate
+	go tool sqlc compile
+	go tool sqlc generate
+
+# Copy the PostgreSQL schema from the api repository
+schema:
+	cp ../api/schema.sql schema.sql
 
 TAG ?= ""
 
