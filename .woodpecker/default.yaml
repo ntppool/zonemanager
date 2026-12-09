@@ -1,0 +1,25 @@
+when:
+  - event: [push, tag, pull_request, manual]
+
+steps:
+  - name: test
+    image: harbor.ntppool.org/dev/woodpecker-std/go-test:v1
+
+  # ntpdb/ must match what sqlc generates from schema.sql and query.sql.
+  - name: sqlc
+    image: golang:1.27.4
+    depends_on: []
+    environment:
+      GOMODCACHE: /go/pkg/mod
+      GOCACHE: /go/pkg/cache
+    volumes:
+      - go-pkg:/go/pkg
+    commands:
+      - go tool sqlc generate
+      - |
+        if [ -n "$$(git status --porcelain -- ntpdb/)" ]; then
+          git status --short -- ntpdb/
+          git diff -- ntpdb/
+          echo "ntpdb/ is out of date; run 'make sqlc' and commit the result" >&2
+          exit 1
+        fi
