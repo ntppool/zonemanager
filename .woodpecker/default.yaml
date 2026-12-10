@@ -5,6 +5,16 @@ steps:
   - name: test
     image: harbor.ntppool.org/dev/woodpecker-std/go-test:v1
 
+  - name: build
+    image: harbor.ntppool.org/dev/woodpecker-std/go-build:v1
+    depends_on: [test]
+
+  - name: docker
+    image: harbor.ntppool.org/dev/woodpecker-std/docker:v1
+    depends_on: [test]
+    settings:
+      repo: ntppool/zonemanager
+
   # ntpdb/ must match what sqlc generates from schema.sql and query.sql.
   - name: sqlc
     image: golang:1.27.4
