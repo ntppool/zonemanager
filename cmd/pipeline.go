@@ -23,7 +23,7 @@ import (
 // Shared holds the flags that analyze and build have in common.
 type Shared struct {
 	DemandURL      string    `name:"demand-url" env:"DEMAND_URL" default:"https://www.ntppool.org/api/data/usercc" help:"Where to fetch each country's share of DNS queries"`
-	DemandSnapshot string    `name:"demand-snapshot" env:"DEMAND_SNAPSHOT" required:"" type:"path" help:"Last-good demand snapshot, used when the fetch fails (build writes it, analyze only reads it)"`
+	DemandSnapshot string    `name:"demand-snapshot" env:"DEMAND_SNAPSHOT" required:"" type:"path" help:"Last-good demand snapshot, used when the fetch fails (build and server write it, analyze only reads it)"`
 	Time           time.Time `name:"time" help:"Time to build for, RFC 3339, for example 2026-12-09T10:00:00Z (default: now)"`
 
 	Coverage         float64       `name:"coverage" default:"0.9" help:"Share of a zone's demand its servers should cover"`
@@ -46,6 +46,17 @@ func (s *Shared) Config() zones.Config {
 		AccountLimit:     s.AccountLimit,
 		SlotLength:       s.Slot,
 	}
+}
+
+// validConfig returns the allocation settings from the flags, checked.
+// Commands check them before reading any input; this also keeps a zero
+// slot length away from zones.Slot.
+func (s *Shared) validConfig() (zones.Config, error) {
+	cfg := s.Config()
+	if err := cfg.Validate(); err != nil {
+		return zones.Config{}, fmt.Errorf("invalid settings: %w", err)
+	}
+	return cfg, nil
 }
 
 // loadStatic reads the --static file: label, then record type, then the
@@ -78,15 +89,11 @@ func run(ctx context.Context, o *Shared, save bool) (report.Report, dbinput.Inpu
 	if t.IsZero() {
 		t = time.Now()
 	}
-	t = t.UTC()
 
-	// Check the settings before reading any input; this also keeps a zero
-	// slot length away from zones.Slot.
-	cfg := o.Config()
-	if err := cfg.Validate(); err != nil {
-		return report.Report{}, dbinput.Inputs{}, fmt.Errorf("invalid settings: %w", err)
+	cfg, err := o.validConfig()
+	if err != nil {
+		return report.Report{}, dbinput.Inputs{}, err
 	}
-	slot := zones.Slot(t, cfg.SlotLength)
 
 	pool, err := pgdb.OpenPool(ctx, pgdb.DefaultPoolOptions())
 	if err != nil {
@@ -94,12 +101,24 @@ func run(ctx context.Context, o *Shared, save bool) (report.Report, dbinput.Inpu
 	}
 	defer pool.Close()
 
-	in, err := dbinput.Load(ctx, ntpdb.New(pool), t)
+	shares, source, err := demand.Load(ctx, http.DefaultClient, o.DemandURL, o.DemandSnapshot, save)
 	if err != nil {
 		return report.Report{}, dbinput.Inputs{}, err
 	}
 
-	shares, source, err := demand.Load(ctx, http.DefaultClient, o.DemandURL, o.DemandSnapshot, save)
+	return allocate(ctx, ntpdb.New(pool), shares, source, t, cfg)
+}
+
+// allocate reads the servers and zones as of t and allocates them for
+// both IP versions with the given demand. cfg must be valid. The report
+// time is t in UTC.
+func allocate(ctx context.Context, q *ntpdb.Queries, shares demand.Shares, source demand.Source,
+	t time.Time, cfg zones.Config,
+) (report.Report, dbinput.Inputs, error) {
+	t = t.UTC()
+	slot := zones.Slot(t, cfg.SlotLength)
+
+	in, err := dbinput.Load(ctx, q, t)
 	if err != nil {
 		return report.Report{}, dbinput.Inputs{}, err
 	}

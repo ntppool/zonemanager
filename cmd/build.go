@@ -2,29 +2,68 @@ package cmd
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 
+	"go.ntppool.org/zonemanager/dbinput"
 	"go.ntppool.org/zonemanager/geodns"
+	"go.ntppool.org/zonemanager/report"
+	"go.ntppool.org/zonemanager/zones"
 )
 
-// BuildCmd writes the GeoDNS zone file.
-type BuildCmd struct {
-	Shared `embed:""`
-
+// ZoneFlags holds the zone file flags that build and server have in common.
+type ZoneFlags struct {
 	Origin string   `name:"origin" required:"" help:"Zone origin, for example pool.ntp.dev"`
 	OutDir string   `name:"out-dir" required:"" type:"path" help:"Directory for <origin>.json"`
 	NS     []string `name:"ns" required:"" help:"Name server for the zone, with trailing dot (repeatable)"`
 	Static string   `name:"static" type:"path" help:"JSON file with extra records: label, record type, records"`
 }
 
-func (c *BuildCmd) Run(ctx context.Context) error {
-	// Check the origin and read the static records first so a bad value
-	// fails before the database is touched.
-	if err := geodns.CheckOrigin(c.Origin); err != nil {
-		return err
+// prepare checks the origin and reads the static records. Commands call
+// it first so a bad value fails before the database is touched.
+func (z *ZoneFlags) prepare() (map[string]map[string]json.RawMessage, error) {
+	if err := geodns.CheckOrigin(z.Origin); err != nil {
+		return nil, err
 	}
-	static, err := loadStatic(c.Static)
+	return loadStatic(z.Static)
+}
+
+// write builds the zone file for rep and writes it to the output
+// directory. The serial is the report time.
+func (z *ZoneFlags) write(ctx context.Context, rep report.Report, in dbinput.Inputs,
+	cfg zones.Config, static map[string]map[string]json.RawMessage,
+) (buildResult, error) {
+	serial := rep.Time.Unix()
+	data, err := geodns.Build(rep.Results, geodns.Options{
+		Origin:       z.Origin,
+		Serial:       serial,
+		TTL:          in.TTL,
+		NS:           z.NS,
+		Static:       static,
+		ServerLimit:  cfg.ServerLimit,
+		AccountLimit: cfg.AccountLimit,
+	})
+	if err != nil {
+		return buildResult{}, fmt.Errorf("building zone file: %w", err)
+	}
+
+	path, err := geodns.WriteFile(z.OutDir, z.Origin, data)
+	if err != nil {
+		return buildResult{}, err
+	}
+	slog.InfoContext(ctx, "wrote zone file", "path", path, "serial", serial, "bytes", len(data))
+	return buildResult{Report: rep, Serial: serial, Bytes: len(data)}, nil
+}
+
+// BuildCmd writes the GeoDNS zone file.
+type BuildCmd struct {
+	Shared    `embed:""`
+	ZoneFlags `embed:""`
+}
+
+func (c *BuildCmd) Run(ctx context.Context) error {
+	static, err := c.prepare()
 	if err != nil {
 		return err
 	}
@@ -34,24 +73,6 @@ func (c *BuildCmd) Run(ctx context.Context) error {
 		return err
 	}
 
-	cfg := c.Config()
-	data, err := geodns.Build(rep.Results, geodns.Options{
-		Origin:       c.Origin,
-		Serial:       rep.Time.Unix(),
-		TTL:          in.TTL,
-		NS:           c.NS,
-		Static:       static,
-		ServerLimit:  cfg.ServerLimit,
-		AccountLimit: cfg.AccountLimit,
-	})
-	if err != nil {
-		return fmt.Errorf("building zone file: %w", err)
-	}
-
-	path, err := geodns.WriteFile(c.OutDir, c.Origin, data)
-	if err != nil {
-		return err
-	}
-	slog.InfoContext(ctx, "wrote zone file", "path", path, "serial", rep.Time.Unix(), "bytes", len(data))
-	return nil
+	_, err = c.write(ctx, rep, in, c.Config(), static)
+	return err
 }

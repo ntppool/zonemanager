@@ -21,6 +21,11 @@ func Slot(t time.Time, length time.Duration) int64 {
 	return s
 }
 
+// SlotStart returns the start of slot n, the inverse of Slot.
+func SlotStart(n int64, length time.Duration) time.Time {
+	return time.Unix(n*int64(length/time.Second), 0)
+}
+
 // candidate is a server that can be ranked for a zone. Weight must be
 // positive.
 type candidate struct {

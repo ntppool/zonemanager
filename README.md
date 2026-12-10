@@ -87,7 +87,7 @@ data-api.
 
 ## Running
 
-Both commands read the api's PostgreSQL database and never write to it.
+All commands read the api's PostgreSQL database and never write to it.
 
 ```sh
 zonemanager analyze --demand-snapshot demand.json
@@ -125,11 +125,11 @@ named by `DATABASE_CONFIG_FILE`, or `database.yaml` (and
 **Demand.** Each country's share of queries is fetched from `--demand-url`
 (`DEMAND_URL`, default `https://www.ntppool.org/api/data/usercc`).
 `--demand-snapshot` (`DEMAND_SNAPSHOT`, required) is the path of the
-last-good copy: `build` updates it after a good fetch, `analyze` only
-reads it. If the fetch fails or the response fails its checks, the
-snapshot is used however old it is, with a logged warning and a line in
-the `analyze` output. The run fails only if the snapshot can't be read
-either. So the first run needs a fetch that works.
+last-good copy: `build` and `server` update it after a good fetch,
+`analyze` only reads it. If the fetch fails or the response fails its
+checks, the snapshot is used however old it is, with a logged warning
+and a line in the `analyze` output. The run fails only if the snapshot
+can't be read either. So the first run needs a fetch that works.
 
 **Settings.** `--time` (RFC 3339, default now) picks the time slot and
 the serial; the zone allocation is repeatable for a given time. The
@@ -138,6 +138,33 @@ allocation settings are flags with defaults: `--coverage` 0.9, `--keep`
 0.15, `--account-limit` 0.20 and `--slot` 15m (at least a minute, in
 whole seconds). The server and account
 limits are hard. There is no ASN limit in this version.
+
+**Server.** `server` takes the same flags as `build` and keeps running.
+It rejects `--time`, since it always builds for the current time. It
+builds the zone file at start, then every `--interval` (default 3m) and
+at each slot boundary, so the overflow rotation changes on time. It
+fetches the demand data again every `--demand-interval` (default 1h),
+and on the next build after a fetch fails. Static records are read once
+at start.
+
+```sh
+zonemanager server --demand-snapshot demand.json \
+    --origin pool.ntp.dev --ns ns1.example.org. --ns ns2.example.org. \
+    --out-dir /var/lib/geodns/dns \
+    --interval 3m --demand-interval 1h --metrics-port 9000 --health-port 8080
+```
+
+A failed build is logged and counted, and the last good zone file stays
+in place. Metrics are on `:9000/metrics`: `zonemanager_builds_total`
+(by `result`), `zonemanager_build_duration_seconds`,
+`zonemanager_last_success_timestamp_seconds`, `zonemanager_zone_serial`,
+`zonemanager_zone_file_bytes`, `zonemanager_demand_from_snapshot`,
+`zonemanager_demand_fetched_timestamp_seconds`, and
+`zonemanager_servers`, `zonemanager_zones` and
+`zonemanager_zones_unsatisfied` (by `ip_version`). Health checks are on
+`:8080`: `/healthz` is always 200, and `/readyz` and `/startupz` are 200
+once a zone file has been written. Alert on a stale
+`zonemanager_last_success_timestamp_seconds`.
 
 ## Development
 

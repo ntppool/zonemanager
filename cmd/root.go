@@ -34,6 +34,7 @@ import (
 type CLI struct {
 	Analyze AnalyzeCmd `cmd:"" help:"Report the zone allocation"`
 	Build   BuildCmd   `cmd:"" help:"Write the GeoDNS zone file"`
+	Server  ServerCmd  `cmd:"" help:"Rebuild the GeoDNS zone file on a schedule and serve metrics and health checks"`
 }
 
 // Execute parses the command line and runs the selected command.
