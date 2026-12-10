@@ -5,13 +5,53 @@
 package ntpdb
 
 import (
-	"github.com/jackc/pgx/v5/pgtype"
+	"database/sql/driver"
+	"fmt"
 )
 
-type Zone struct {
-	ID          int64       `json:"id"`
-	Name        string      `json:"name"`
-	Description pgtype.Text `json:"description"`
-	ParentID    pgtype.Int8 `json:"parent_id"`
-	Dns         bool        `json:"dns"`
+type ServersIpVersion string
+
+const (
+	ServersIpVersionV4 ServersIpVersion = "v4"
+	ServersIpVersionV6 ServersIpVersion = "v6"
+)
+
+func (e *ServersIpVersion) Scan(src interface{}) error {
+	switch s := src.(type) {
+	case []byte:
+		*e = ServersIpVersion(s)
+	case string:
+		*e = ServersIpVersion(s)
+	default:
+		return fmt.Errorf("unsupported scan type for ServersIpVersion: %T", src)
+	}
+	return nil
+}
+
+type NullServersIpVersion struct {
+	ServersIpVersion ServersIpVersion `json:"servers_ip_version"`
+	Valid            bool             `json:"valid"` // Valid is true if ServersIpVersion is not NULL
+}
+
+// Scan implements the Scanner interface.
+func (ns *NullServersIpVersion) Scan(value interface{}) error {
+	if value == nil {
+		ns.ServersIpVersion, ns.Valid = "", false
+		return nil
+	}
+	ns.Valid = true
+	return ns.ServersIpVersion.Scan(value)
+}
+
+// Value implements the driver Valuer interface.
+func (ns NullServersIpVersion) Value() (driver.Value, error) {
+	if !ns.Valid {
+		return nil, nil
+	}
+	return string(ns.ServersIpVersion), nil
+}
+
+type ServerZone struct {
+	ServerID int64 `json:"server_id"`
+	ZoneID   int64 `json:"zone_id"`
 }

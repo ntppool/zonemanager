@@ -6,9 +6,8 @@ between the [api](https://gitea.develooper.com/ntppool/api) and the ntppool
 website, and to change how servers get assigned to zones: by capacity
 and demand instead of plain zone membership.
 
-This is early work in progress. Most of the zone logic exists only as
-design notes, and the code doesn't build yet (`zones/zones.go` is a
-sketch with an unfinished `Build` method).
+This is early work in progress. `analyze` and `build` exist; they haven't
+been run against production data yet.
 
 ## How zones are built today
 
@@ -43,8 +42,8 @@ The JSON has `serial` (the current Unix time), `ttl`, `data` and
 
 ## Plans
 
-[NOTES.md](NOTES.md) and the comments in [zones/zones.go](zones/zones.go)
-have the current design. In short:
+[NOTES.md](NOTES.md) has the earlier design notes, and the design spec
+and implementation plan are in the ntppool-plans repository. In short:
 
 **Names.** The existing `pool.ntp.org` names keep working through a
 DNAME to `pool.classic.ntp.dev`, which starts out with the zones from
@@ -75,12 +74,70 @@ data-api.
 
 | Path | What it is |
 | --- | --- |
-| `main.go`, `cmd/` | Kong CLI. `analyze` is the only command, and it's a stub. |
-| `zones/` | Zone builder (sketch). |
+| `main.go`, `cmd/` | Kong CLI: `analyze` and `build`, and the pipeline they share. |
+| `zones/` | Allocation: which servers go in which zone, for one IP version and time slot. Pure code, no I/O. |
+| `dbinput/` | Reads zones, eligible servers and the DNS TTL from the database (read-only). |
+| `demand/` | Fetches each country's share of DNS queries and keeps the last-good snapshot. |
+| `geodns/` | Renders the allocation as a GeoDNS zone file. |
+| `report/` | The text and JSON output of `analyze`. |
 | `ntpdb/` | sqlc generated database code (pgx/v5). Don't edit by hand. |
 | `query.sql` | sqlc queries. |
 | `schema.sql` | PostgreSQL schema, copied from the api. |
 | `NOTES.md` | Design notes. |
+
+## Running
+
+Both commands read the api's PostgreSQL database and never write to it.
+
+```sh
+zonemanager analyze --demand-snapshot demand.json
+zonemanager build --demand-snapshot demand.json \
+    --origin pool.ntp.dev --ns ns1.example.org. --ns ns2.example.org. \
+    --out-dir /var/lib/geodns/dns
+```
+
+`analyze` prints what each country zone gets: demand, target, members
+and whether it is satisfied. `--json` writes the full report, with every
+zone's members. `build` writes `<out-dir>/<origin>.json` for GeoDNS
+(through a dot-file and a rename, so GeoDNS never reads a partial file),
+with the serial set to the build time. Before the rename it reads the new
+file with GeoDNS's own zone reader. It exits with an error and writes
+nothing if an input is missing or fails a check, or if GeoDNS can't read
+the file.
+
+The zone file has the `time` label (all pool servers), `time.<continent>`,
+`time.<country>` and `time.gb` as an alias of `time.uk`. Extra records
+(`www`, TXT and so on) come from `--static`, a JSON file
+of label, then record type, then the records as GeoDNS expects them:
+
+```json
+{"www": {"a": [["192.0.2.10", 100]]}, "": {"txt": "v=spf1 -all"}}
+```
+
+Labels and record types are lowercased, as GeoDNS does. Static records
+can't add A or AAAA records at the apex, or a record type the builder
+generates for that label.
+
+**Database.** The connection comes from `DATABASE_URI`, or the YAML file
+named by `DATABASE_CONFIG_FILE`, or `database.yaml` (and
+`/vault/secrets/database.yaml`), or the standard `PG*` variables.
+
+**Demand.** Each country's share of queries is fetched from `--demand-url`
+(`DEMAND_URL`, default `https://www.ntppool.org/api/data/usercc`).
+`--demand-snapshot` (`DEMAND_SNAPSHOT`, required) is the path of the
+last-good copy: `build` updates it after a good fetch, `analyze` only
+reads it. If the fetch fails or the response fails its checks, the
+snapshot is used however old it is, with a logged warning and a line in
+the `analyze` output. The run fails only if the snapshot can't be read
+either. So the first run needs a fetch that works.
+
+**Settings.** `--time` (RFC 3339, default now) picks the time slot and
+the serial; the zone allocation is repeatable for a given time. The
+allocation settings are flags with defaults: `--coverage` 0.9, `--keep`
+1.0, `--min-servers` 20, `--min-servers-factor` 0.3, `--server-limit`
+0.15, `--account-limit` 0.20 and `--slot` 15m (at least a minute, in
+whole seconds). The server and account
+limits are hard. There is no ASN limit in this version.
 
 ## Development
 

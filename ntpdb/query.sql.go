@@ -7,39 +7,126 @@ package ntpdb
 
 import (
 	"context"
+
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
-const getSystemSetting = `-- name: GetSystemSetting :one
-select value from system_settings where key = $1
+const getSystemSettingInt = `-- name: GetSystemSettingInt :one
+SELECT CAST(value::text AS INTEGER) AS value
+FROM system_settings
+WHERE key = $1
 `
 
-func (q *Queries) GetSystemSetting(ctx context.Context, key string) ([]byte, error) {
-	row := q.db.QueryRow(ctx, getSystemSetting, key)
-	var value []byte
+func (q *Queries) GetSystemSettingInt(ctx context.Context, key string) (int32, error) {
+	row := q.db.QueryRow(ctx, getSystemSettingInt, key)
+	var value int32
 	err := row.Scan(&value)
 	return value, err
 }
 
-const getZones = `-- name: GetZones :many
-SELECT id, name, description, parent_id, dns FROM zones
+const listActiveServers = `-- name: ListActiveServers :many
+SELECT s.id, s.ip, s.ip_version, s.netspeed, s.account_id
+FROM servers s
+WHERE s.in_pool = 1
+  AND s.score_raw >= $1
+  AND s.netspeed > 0
+  AND (s.deletion_on IS NULL OR s.deletion_on > $2::date + ($3::int * INTERVAL '1 day'))
+ORDER BY s.id
 `
 
-func (q *Queries) GetZones(ctx context.Context) ([]Zone, error) {
-	rows, err := q.db.Query(ctx, getZones)
+type ListActiveServersParams struct {
+	ScoreThreshold float64     `json:"score_threshold"`
+	AsOf           pgtype.Date `json:"as_of"`
+	LeadDays       int32       `json:"lead_days"`
+}
+
+type ListActiveServersRow struct {
+	ID        int64            `json:"id"`
+	Ip        string           `json:"ip"`
+	IpVersion ServersIpVersion `json:"ip_version"`
+	Netspeed  int64            `json:"netspeed"`
+	AccountID pgtype.Int8      `json:"account_id"`
+}
+
+// Servers DNS serves under the api's rule (GetZoneActiveServers in the api's
+// sql/zones.sql), with the as-of date passed in instead of now().
+func (q *Queries) ListActiveServers(ctx context.Context, arg ListActiveServersParams) ([]ListActiveServersRow, error) {
+	rows, err := q.db.Query(ctx, listActiveServers, arg.ScoreThreshold, arg.AsOf, arg.LeadDays)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var items []Zone
+	var items []ListActiveServersRow
 	for rows.Next() {
-		var i Zone
+		var i ListActiveServersRow
 		if err := rows.Scan(
 			&i.ID,
-			&i.Name,
-			&i.Description,
-			&i.ParentID,
-			&i.Dns,
+			&i.Ip,
+			&i.IpVersion,
+			&i.Netspeed,
+			&i.AccountID,
 		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listDnsZones = `-- name: ListDnsZones :many
+SELECT id, name, parent_id
+FROM zones
+WHERE dns = true
+ORDER BY name
+`
+
+type ListDnsZonesRow struct {
+	ID       int64       `json:"id"`
+	Name     string      `json:"name"`
+	ParentID pgtype.Int8 `json:"parent_id"`
+}
+
+func (q *Queries) ListDnsZones(ctx context.Context) ([]ListDnsZonesRow, error) {
+	rows, err := q.db.Query(ctx, listDnsZones)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListDnsZonesRow
+	for rows.Next() {
+		var i ListDnsZonesRow
+		if err := rows.Scan(&i.ID, &i.Name, &i.ParentID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listServerZones = `-- name: ListServerZones :many
+SELECT sz.server_id, sz.zone_id
+FROM server_zones sz
+JOIN zones z ON z.id = sz.zone_id
+WHERE z.dns = true
+ORDER BY sz.server_id, sz.zone_id
+`
+
+func (q *Queries) ListServerZones(ctx context.Context) ([]ServerZone, error) {
+	rows, err := q.db.Query(ctx, listServerZones)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ServerZone
+	for rows.Next() {
+		var i ServerZone
+		if err := rows.Scan(&i.ServerID, &i.ZoneID); err != nil {
 			return nil, err
 		}
 		items = append(items, i)

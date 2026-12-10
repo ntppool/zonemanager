@@ -32,7 +32,8 @@ import (
 
 // CLI is the top level command line definition.
 type CLI struct {
-	Analyze AnalyzeCmd `cmd:"" help:"Analyze traffic and zones"`
+	Analyze AnalyzeCmd `cmd:"" help:"Report the zone allocation"`
+	Build   BuildCmd   `cmd:"" help:"Write the GeoDNS zone file"`
 }
 
 // Execute parses the command line and runs the selected command.
