@@ -172,14 +172,14 @@ func TestExcessIsLent(t *testing.T) {
 	res := mustAllocate(t, in, testConfig(), 0)
 	de, fr := zoneOf(t, res, "de"), zoneOf(t, res, "fr")
 	near(t, "de native", de.Native, 40, 1e-6)
-	near(t, "de overflow", de.Overflow, 0, 1e-6)
-	near(t, "fr overflow", fr.Overflow, 324, 1e-6)
+	near(t, "de imported", de.Imported, 0, 1e-6)
+	near(t, "fr imported", fr.Imported, 324, 1e-6)
 	near(t, "fr native", fr.Native, 0, 1e-9)
 	near(t, "residual", res.Residual, 36, 1e-6)
 	var ws []float64
 	for _, m := range fr.Members {
-		if !m.Overflow {
-			t.Errorf("fr member %d is not overflow", m.ServerID)
+		if !m.Imported {
+			t.Errorf("fr member %d is not imported", m.ServerID)
 		}
 		ws = append(ws, m.Weight)
 	}
@@ -189,6 +189,57 @@ func TestExcessIsLent(t *testing.T) {
 	}
 	for i, want := range []float64{90, 90, 90, 54} {
 		near(t, "fr weight", ws[i], want, 1e-6)
+	}
+	if len(res.Supply) != 1 {
+		t.Errorf("supply = %v, want de only", res.Supply)
+	}
+	near(t, "de lent", res.Supply["de"].Lent, 324, 1e-6)
+	near(t, "de idle", res.Supply["de"].Idle, 36, 1e-6)
+}
+
+func TestSupplyFollowsNativeOffers(t *testing.T) {
+	// Server 1 offers p 750 and q 250 and fills both natively (300 and
+	// 100). r has no servers and imports 450 of the 600 left.
+	in := input([]Country{ctry("p", "europe", 0.3), ctry("q", "europe", 0.1), ctry("r", "europe", 0.5)},
+		srv(1, 1000, "a1", "p", "q"))
+	res := mustAllocate(t, in, testConfig(), 0)
+	near(t, "r imported", zoneOf(t, res, "r").Imported, 450, 1e-6)
+	near(t, "p lent", res.Supply["p"].Lent, 337.5, 1e-6)
+	near(t, "p idle", res.Supply["p"].Idle, 112.5, 1e-6)
+	near(t, "q lent", res.Supply["q"].Lent, 112.5, 1e-6)
+	near(t, "q idle", res.Supply["q"].Idle, 37.5, 1e-6)
+	if _, ok := res.Supply["r"]; ok {
+		t.Errorf("r has no servers but has supply %v", res.Supply["r"])
+	}
+}
+
+func TestSupplySplitsZeroDemandServersEqually(t *testing.T) {
+	servers := []Server{
+		srv(1, 100, "a1", "p"),
+		srv(2, 300, "a2", "y", "z"), // both without demand
+		srv(3, 200, "a3"),           // in no country
+	}
+	in := input([]Country{ctry("p", "europe", 0.6), ctry("y", "europe", 0), ctry("z", "europe", 0)}, servers...)
+	res := mustAllocate(t, in, testConfig(), 0)
+
+	y, z, none := res.Supply["y"], res.Supply["z"], res.Supply[""]
+	near(t, "y lent", y.Lent, z.Lent, 1e-9)
+	near(t, "y idle", y.Idle, z.Idle, 1e-9)
+	near(t, "y and z", y.Lent+y.Idle+z.Lent+z.Idle, 300, 1e-6)
+	near(t, "no country", none.Lent+none.Idle, 200, 1e-6)
+
+	var lent, idle, imported float64
+	for _, s := range res.Supply {
+		lent += s.Lent
+		idle += s.Idle
+	}
+	for _, c := range res.Countries {
+		imported += c.Imported
+	}
+	near(t, "lent vs imported", lent, imported, 1e-6)
+	near(t, "idle vs residual", idle, res.Residual, 1e-6)
+	if imported <= 0 {
+		t.Errorf("p imported nothing; the test needs it to import")
 	}
 }
 
@@ -203,7 +254,7 @@ func TestSelfSufficientZoneKeepsCapacity(t *testing.T) {
 	k := zoneOf(t, res, "k")
 	near(t, "native", k.Native, 100, 1e-6)
 	near(t, "big server", weightOf(k, 1), 100*15.0/105, 1e-6)
-	near(t, "overflow", k.Overflow, 0, 1e-9)
+	near(t, "imported", k.Imported, 0, 1e-9)
 }
 
 func TestCapacityRichServerPoorZone(t *testing.T) {
@@ -220,16 +271,16 @@ func TestCapacityRichServerPoorZone(t *testing.T) {
 	res := mustAllocate(t, in, cfg, 0)
 	k := zoneOf(t, res, "k")
 	near(t, "native", k.Native, 6500, 1e-6)
-	near(t, "overflow", k.Overflow, 1000, 1e-6)
+	near(t, "imported", k.Imported, 1000, 1e-6)
 	if len(k.Members) != 20 {
 		t.Errorf("members = %d, want 20", len(k.Members))
 	}
 	for _, m := range k.Members {
-		if !m.Overflow && m.Weight > 650+1e-6 {
+		if !m.Imported && m.Weight > 650+1e-6 {
 			t.Errorf("native %d has weight %v, want at most 650", m.ServerID, m.Weight)
 		}
-		if m.Overflow {
-			near(t, "overflow member", m.Weight, 100, 1e-6)
+		if m.Imported {
+			near(t, "imported member", m.Weight, 100, 1e-6)
 		}
 	}
 	if !k.Satisfied {
@@ -324,7 +375,7 @@ func TestAccountNativeAndOverflowInOneZone(t *testing.T) {
 	res := mustAllocate(t, in, limited(testConfig(), 1.0, 0.2), 0)
 	z := zoneOf(t, res, "z")
 	near(t, "native", z.Native, 500, 1e-6)
-	near(t, "overflow", z.Overflow, 0, 1e-6)
+	near(t, "imported", z.Imported, 0, 1e-6)
 }
 
 func TestSortShort(t *testing.T) {

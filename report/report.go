@@ -133,32 +133,58 @@ func writeVersion(b *bytes.Buffer, r Report, res zones.Result) {
 	})
 
 	tw := tabwriter.NewWriter(b, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "zone\tdemand\ttarget\tnative\toverflow\tmembers\tmin\tload\tstatus")
+	fmt.Fprintln(tw, "zone\tdemand\ttarget\tnative\timported\tlent\tidle\tmembers\tmin\tload\tstatus")
+	zoned := make(map[string]bool, len(countries))
 	for _, z := range countries {
+		zoned[z.Name] = true
 		status := "ok"
 		if !z.Satisfied {
 			status = "short"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%.1f\t%.1f\t%.1f\t%d\t%d\t%s\t%s\n",
-			z.Name, percent(z.Demand), z.Target, z.Native, z.Overflow, len(z.Members), z.MinServers, loadFactor(z), status)
+		s := res.Supply[z.Name]
+		fmt.Fprintf(tw, "%s\t%s\t%.1f\t%.1f\t%.1f\t%.1f\t%.1f\t%d\t%d\t%s\t%s\n",
+			z.Name, percent(z.Demand), z.Target, z.Native, z.Imported, s.Lent, s.Idle,
+			len(z.Members), z.MinServers, loadFactor(z), status)
+	}
+	// Countries with servers but no demand only lend or sit idle.
+	var supplyOnly []string
+	for c := range res.Supply {
+		if !zoned[c] {
+			supplyOnly = append(supplyOnly, c)
+		}
+	}
+	slices.SortFunc(supplyOnly, func(a, c string) int {
+		sa, sc := res.Supply[a], res.Supply[c]
+		if d := cmp.Compare(sc.Lent+sc.Idle, sa.Lent+sa.Idle); d != 0 {
+			return d
+		}
+		return cmp.Compare(a, c)
+	})
+	for _, c := range supplyOnly {
+		s := res.Supply[c]
+		label := c
+		if label == "" {
+			label = "(none)"
+		}
+		fmt.Fprintf(tw, "%s\t%s\t-\t-\t-\t%.1f\t%.1f\t-\t-\t-\t-\n", label, percent(0), s.Lent, s.Idle)
 	}
 	_ = tw.Flush()
 
-	fmt.Fprintf(b, "\nOverflow servers (%s)\n", name)
+	fmt.Fprintf(b, "\nImported servers (%s)\n", name)
 	found := false
 	for _, z := range countries {
-		var overflow []zones.Member
+		var imported []zones.Member
 		for _, m := range z.Members {
-			if m.Overflow {
-				overflow = append(overflow, m)
+			if m.Imported {
+				imported = append(imported, m)
 			}
 		}
-		if len(overflow) == 0 {
+		if len(imported) == 0 {
 			continue
 		}
 		found = true
 		fmt.Fprintf(b, "  %s:\n", z.Name)
-		for _, m := range overflow {
+		for _, m := range imported {
 			fmt.Fprintf(b, "    server %d  %s  account %s  weight %.1f\n", m.ServerID, m.IP, m.Account, m.Weight)
 		}
 	}

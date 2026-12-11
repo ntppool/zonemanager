@@ -14,13 +14,19 @@ type ZoneResult struct {
 	Name, Continent  string
 	Demand, Target   float64
 	MinServers       int
-	Native, Overflow float64  // weight sums
+	Native, Imported float64  // weight sums
 	Members          []Member // sorted by ServerID, weight > 0 only, one entry per server
-	Satisfied        bool     // Native+Overflow >= Coverage×Target(1−eps) and len(Members) >= MinServers
+	Satisfied        bool     // Native+Imported >= Coverage×Target(1−eps) and len(Members) >= MinServers
 }
 
-// Total is the zone's weight, native and overflow.
-func (z ZoneResult) Total() float64 { return z.Native + z.Overflow }
+// Total is the zone's weight, native and imported.
+func (z ZoneResult) Total() float64 { return z.Native + z.Imported }
+
+// Supply is what the servers in one country give outside their own zone.
+type Supply struct {
+	Lent float64 // weight in other countries' zones
+	Idle float64 // spare left after backfill
+}
 
 // Result is the allocation for one IP version.
 type Result struct {
@@ -32,6 +38,12 @@ type Result struct {
 	Countries  []ZoneResult
 	Continents map[string][]Member // members of each continent zone, full netspeed
 	Global     []Member            // members of "@", full netspeed
+
+	// Supply is keyed by country name, for every country with servers;
+	// servers in no country are under "". A server in several countries
+	// is split between them as its native offers are, or equally when
+	// none of them has demand. Idle adds up to Residual.
+	Supply map[string]Supply
 }
 
 // sliceSkip is the fraction of a slice (or of the remaining need, if
@@ -332,6 +344,7 @@ func Allocate(in Input, cfg Config, slot int64) (Result, error) {
 		Continents: make(map[string][]Member, len(in.Continents)),
 	}
 	res.Residual = sumFloats(a.spare)
+	res.Supply = a.supply(demand)
 	for _, z := range a.zones {
 		zr := ZoneResult{
 			Name:       z.name,
@@ -351,10 +364,10 @@ func Allocate(in Input, cfg Config, slot int64) (Result, error) {
 				IP:       servers[i].IP,
 				Account:  servers[i].Account,
 				Weight:   w,
-				Overflow: over,
+				Imported: over,
 			})
 			if over {
-				zr.Overflow += w
+				zr.Imported += w
 			} else {
 				zr.Native += w
 			}
@@ -378,6 +391,43 @@ func Allocate(in Input, cfg Config, slot int64) (Result, error) {
 		}
 	}
 	return res, nil
+}
+
+// supply splits each server's lent weight and idle spare between its
+// countries: in proportion to its native offers, or equally when none of
+// its countries has demand. Servers in no country count under "".
+func (a *allocator) supply(demand map[string]float64) map[string]Supply {
+	lent := make([]float64, len(a.servers))
+	for _, z := range a.zones {
+		for i, w := range z.w {
+			if !z.nativeSet[i] {
+				lent[i] += w
+			}
+		}
+	}
+	out := make(map[string]Supply)
+	add := func(country string, share float64, i int) {
+		s := out[country]
+		s.Lent += share * lent[i]
+		s.Idle += share * a.spare[i]
+		out[country] = s
+	}
+	for i, s := range a.servers {
+		offers := splitOffers(s, demand)
+		switch {
+		case len(offers) > 0:
+			for c, amt := range offers {
+				add(c, amt/float64(s.Netspeed), i)
+			}
+		case len(s.Countries) > 0:
+			for _, c := range s.Countries {
+				add(c, 1/float64(len(s.Countries)), i)
+			}
+		default:
+			add("", 1, i)
+		}
+	}
+	return out
 }
 
 func sumFloats(ws []float64) float64 {

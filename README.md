@@ -97,7 +97,11 @@ zonemanager build --demand-snapshot demand.json \
 ```
 
 `analyze` prints what each country zone gets: demand, target, members
-and whether it is satisfied. `--json` writes the full report, with every
+and whether it is satisfied. `native` is the weight from the country's
+own servers and `imported` the weight from servers in other countries.
+`lent` is what the country's servers carry in other zones and `idle`
+what they have left; countries with servers but no demand get a row of
+their own. `--json` writes the full report, with every
 zone's members. `build` writes `<out-dir>/<origin>.json` for GeoDNS
 (through a dot-file and a rename, so GeoDNS never reads a partial file),
 with the serial set to the build time. Before the rename it reads the new

@@ -33,17 +33,22 @@ func sampleReport() Report {
 				Countries: []zones.ZoneResult{
 					{
 						Name: "de", Continent: "europe", Demand: 0.1, Target: 500,
-						MinServers: 2, Native: 450, Overflow: 50, Satisfied: true,
+						MinServers: 2, Native: 450, Imported: 50, Satisfied: true,
 						Members: []zones.Member{
 							{ServerID: 1, IP: "192.0.2.1", Account: "a1", Weight: 450},
-							{ServerID: 9, IP: "198.51.100.9", Account: "a2", Weight: 50, Overflow: true},
+							{ServerID: 9, IP: "198.51.100.9", Account: "a2", Weight: 50, Imported: true},
 						},
 					},
 					{
 						Name: "us", Continent: "north-america", Demand: 0.2, Target: 1000,
-						MinServers: 20, Native: 100, Overflow: 0, Satisfied: false,
+						MinServers: 20, Native: 100, Imported: 0, Satisfied: false,
 						Members: []zones.Member{{ServerID: 2, IP: "192.0.2.2", Account: "a3", Weight: 100}},
 					},
+				},
+				Supply: map[string]zones.Supply{
+					"de": {Idle: 200},
+					"fr": {Lent: 50, Idle: 30},
+					"":   {Idle: 20},
 				},
 			},
 			{IPVersion: zones.V6, Slot: 1_996_000, Capacity: 800, Servers: 4, Residual: 3},
@@ -102,7 +107,7 @@ func TestTextListsShortZonesUnmatchedAndResidual(t *testing.T) {
 		"0.42%", // unmatched xk
 		"1.23%", // unknown IPv4 share
 		"4.56%", // unknown IPv6 share
-		"Overflow servers",
+		"Imported servers",
 		"198.51.100.9",
 	} {
 		if !strings.Contains(out, want) {
@@ -135,6 +140,40 @@ func TestTextListsShortZonesUnmatchedAndResidual(t *testing.T) {
 	}
 }
 
+func TestTextShowsLentAndIdle(t *testing.T) {
+	out := text(t, sampleReport())
+	rows := map[string][]string{}
+	var order []string
+	// The IPv4 table: from its header to the first blank line.
+	for _, line := range strings.Split(out, "\n") {
+		f := strings.Fields(line)
+		if len(order) == 0 && (len(f) == 0 || f[0] != "zone") {
+			continue
+		}
+		if len(f) == 0 {
+			break
+		}
+		rows[f[0]] = f
+		order = append(order, f[0])
+	}
+	want := map[string][]string{
+		"zone":   {"zone", "demand", "target", "native", "imported", "lent", "idle", "members", "min", "load", "status"},
+		"de":     {"de", "10.00%", "500.0", "450.0", "50.0", "0.0", "200.0", "2", "2", "1.0", "ok"},
+		"us":     {"us", "20.00%", "1000.0", "100.0", "0.0", "0.0", "0.0", "1", "20", "10.0", "short"},
+		"fr":     {"fr", "0.00%", "-", "-", "-", "50.0", "30.0", "-", "-", "-", "-"},
+		"(none)": {"(none)", "0.00%", "-", "-", "-", "0.0", "20.0", "-", "-", "-", "-"},
+	}
+	for name, w := range want {
+		if got := strings.Join(rows[name], " "); got != strings.Join(w, " ") {
+			t.Errorf("%s row = %q, want %q", name, got, strings.Join(w, " "))
+		}
+	}
+	// Zones with demand first, then supply-only countries, most supply first.
+	if got := strings.Join(order, " "); got != "zone us de fr (none)" {
+		t.Errorf("row order = %q\n%s", got, out)
+	}
+}
+
 func TestJSONRoundTrips(t *testing.T) {
 	r := sampleReport()
 	var b bytes.Buffer
@@ -152,8 +191,8 @@ func TestJSONRoundTrips(t *testing.T) {
 	if len(zs) != 2 || zs[0].Name != "de" || len(zs[0].Members) != 2 || zs[1].Name != "us" || len(zs[1].Members) != 1 {
 		t.Errorf("countries = %+v", zs)
 	}
-	if !zs[0].Members[1].Overflow || zs[0].Members[1].IP != "198.51.100.9" {
-		t.Errorf("overflow member lost: %+v", zs[0].Members)
+	if !zs[0].Members[1].Imported || zs[0].Members[1].IP != "198.51.100.9" {
+		t.Errorf("imported member lost: %+v", zs[0].Members)
 	}
 	if got.Unmatched[zones.V4]["xk"] != 0.0042 || got.Unknown[zones.V6] != 0.0456 {
 		t.Errorf("unmatched/unknown = %v / %v", got.Unmatched, got.Unknown)

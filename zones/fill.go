@@ -14,7 +14,7 @@ type Member struct {
 	IP       string
 	Account  string
 	Weight   float64
-	Overflow bool // the server isn't native to the zone
+	Imported bool // the server isn't native to the zone
 }
 
 // offer is capacity a server offers to one zone.
