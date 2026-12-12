@@ -102,6 +102,7 @@ type zoneState struct {
 	demand, target  float64
 	min             int
 	m               float64 // slice: target / min
+	tol             float64 // eps × target: less weight than this is none
 
 	natives   []nativeOffer // server order
 	nativeSet map[int]bool
@@ -167,7 +168,6 @@ type allocator struct {
 	idxByID map[int64]int
 	C       float64
 	zones   []*zoneState // by name
-	tol     float64
 }
 
 // Validate checks the settings. Allocate calls it; callers can call it
@@ -263,7 +263,6 @@ func Allocate(in Input, cfg Config, slot int64) (Result, error) {
 		a.C += float64(s.Netspeed)
 	}
 	n := len(servers)
-	a.tol = eps * a.C
 
 	// Targets and minimum server counts.
 	byName := make(map[string]*zoneState)
@@ -279,6 +278,7 @@ func Allocate(in Input, cfg Config, slot int64) (Result, error) {
 			demand:    c.Demand,
 			target:    c.Demand * a.C,
 			min:       minS,
+			tol:       eps * c.Demand * a.C,
 			nativeSet: make(map[int]bool),
 			w:         make(map[int]float64),
 			acct:      make(map[int]float64),
@@ -501,12 +501,13 @@ func (a *allocator) backfill(countries map[string]Country) error {
 		if round > maxRounds {
 			return fmt.Errorf("backfill didn't finish in %d rounds (bug)", maxRounds)
 		}
-		var added float64
+		progress := false
 		for _, sc := range scopes {
-			added += a.backfillScope(sc)
+			if a.backfillScope(sc) {
+				progress = true
+			}
 		}
-		// <=, not <: with no servers both are 0.
-		if added <= a.tol {
+		if !progress {
 			return nil
 		}
 	}
@@ -516,8 +517,8 @@ func (a *allocator) backfill(countries map[string]Country) error {
 func (sc *scope) inPool(i int) bool { return sc.pool == nil || sc.pool[i] }
 
 // backfillScope runs one backfill pass over the zones of one scope and
-// returns the weight it added.
-func (a *allocator) backfillScope(sc *scope) float64 {
+// reports whether any zone gained more than its tolerance.
+func (a *allocator) backfillScope(sc *scope) bool {
 	cfg := a.cfg
 	type need struct {
 		z                  *zoneState
@@ -536,14 +537,14 @@ func (a *allocator) backfillScope(sc *scope) float64 {
 		if !z.countDone[sc.kind] {
 			nd.countNeed = math.Max(0, float64(z.min-z.members)) * z.m
 		}
-		if t := nd.capNeed + nd.countNeed; t > a.tol {
+		if t := nd.capNeed + nd.countNeed; t > z.tol {
 			needs[z.name] = nd
 			sumNeed += t
 			short = append(short, shortZone{Name: z.name, Total: z.total, Target: z.target, Demand: z.demand})
 		}
 	}
 	if len(short) == 0 {
-		return 0
+		return false
 	}
 	var S float64
 	for i := range a.servers {
@@ -561,7 +562,7 @@ func (a *allocator) backfillScope(sc *scope) float64 {
 	}
 	sortShort(short)
 
-	var added float64
+	progress := false
 	for _, sz := range short {
 		nd := needs[sz.Name]
 		z := nd.z
@@ -572,19 +573,21 @@ func (a *allocator) backfillScope(sc *scope) float64 {
 			return z2.total
 		})
 		z2, used, newServer := a.fillTo(z, f2, sc)
-		added += z2.total - z.total
+		if z2.total-z.total > z.tol {
+			progress = true
+		}
 		z.w, z.acct, z.total, z.members = z2.w, z2.acct, z2.total, z2.members
 		for i, u := range used {
 			a.spare[i] -= u
 		}
-		if f2 < hi-a.tol {
+		if f2 < hi-z.tol {
 			z.sat.mark(sc.kind)
 		}
 		if nd.countNeed > 0 && !newServer {
 			z.countDone.mark(sc.kind)
 		}
 	}
-	return added
+	return progress
 }
 
 // compactOrder drops candidates that have run out of spare capacity, which

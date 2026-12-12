@@ -259,6 +259,26 @@ func TestSupplyKeepsZeroDemandCountryOfMixedServer(t *testing.T) {
 	near(t, "p lent", res.Supply["p"].Lent, zoneOf(t, res, "q").Imported, 1e-6)
 }
 
+func TestTinyZoneIsFilled(t *testing.T) {
+	// The pool is big and t's target is 1, far below eps × capacity: t
+	// still gets filled.
+	var servers []Server
+	for i := int64(1); i <= 4; i++ {
+		servers = append(servers, srv(i, 1_000_000_000, fmt.Sprintf("a%d", i), "x"))
+	}
+	in := input([]Country{ctry("t", "europe", 1/4e9), ctry("x", "europe", 0)}, servers...)
+	cfg := testConfig()
+	cfg.MinServersFloor = 2
+	res := mustAllocate(t, in, cfg, 0)
+	tz := zoneOf(t, res, "t")
+	if !tz.Satisfied {
+		t.Errorf("t = %+v, want it satisfied", tz)
+	}
+	if len(tz.Members) < 2 {
+		t.Errorf("t has %d members, want at least 2", len(tz.Members))
+	}
+}
+
 func TestSelfSufficientZoneKeepsCapacity(t *testing.T) {
 	servers := []Server{srv(1, 900, "a1", "k")}
 	for i := int64(2); i <= 10; i++ {
