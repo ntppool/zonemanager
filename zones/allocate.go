@@ -395,7 +395,8 @@ func Allocate(in Input, cfg Config, slot int64) (Result, error) {
 
 // supply splits each server's lent weight and idle spare between its
 // countries: in proportion to its native offers, or equally when none of
-// its countries has demand. Servers in no country count under "".
+// its countries has demand. Servers in no country count under "". Every
+// country with a server has an entry, zero if it gets no share.
 func (a *allocator) supply(demand map[string]float64) map[string]Supply {
 	lent := make([]float64, len(a.servers))
 	for _, z := range a.zones {
@@ -413,6 +414,13 @@ func (a *allocator) supply(demand map[string]float64) map[string]Supply {
 		out[country] = s
 	}
 	for i, s := range a.servers {
+		// Every country with a server gets an entry, even one that
+		// gets no share of it.
+		for _, c := range s.Countries {
+			if _, ok := out[c]; !ok {
+				out[c] = Supply{}
+			}
+		}
 		offers := splitOffers(s, demand)
 		switch {
 		case len(offers) > 0:

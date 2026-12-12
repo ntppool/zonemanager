@@ -243,6 +243,22 @@ func TestSupplySplitsZeroDemandServersEqually(t *testing.T) {
 	}
 }
 
+func TestSupplyKeepsZeroDemandCountryOfMixedServer(t *testing.T) {
+	// Server 1 is the only server in y, which has no demand; all its
+	// supply goes to p, but y still gets an entry.
+	in := input([]Country{ctry("p", "europe", 0.5), ctry("q", "europe", 0.4), ctry("y", "europe", 0)},
+		srv(1, 1000, "a1", "p", "y"))
+	res := mustAllocate(t, in, testConfig(), 0)
+	y, ok := res.Supply["y"]
+	if !ok {
+		t.Fatalf("supply = %v, want an entry for y", res.Supply)
+	}
+	if y != (Supply{}) {
+		t.Errorf("y supply = %+v, want zero", y)
+	}
+	near(t, "p lent", res.Supply["p"].Lent, zoneOf(t, res, "q").Imported, 1e-6)
+}
+
 func TestSelfSufficientZoneKeepsCapacity(t *testing.T) {
 	servers := []Server{srv(1, 900, "a1", "k")}
 	for i := int64(2); i <= 10; i++ {
