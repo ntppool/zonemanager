@@ -201,3 +201,53 @@ func TestJSONRoundTrips(t *testing.T) {
 		t.Errorf("demand = %+v, end %v", got.Demand, got.DemandEnd)
 	}
 }
+
+func TestTextImportsBySourceContinent(t *testing.T) {
+	r := sampleReport()
+	r.Results[0].Continents = map[string][]zones.Member{"europe": nil, "asia": nil, "north-america": nil}
+	r.Results[0].Countries = []zones.ZoneResult{
+		{Name: "cn", Continent: "asia", Imported: 30e6, ImportedFrom: []zones.ImportShare{
+			{Continent: "asia", Pass: zones.PassContinent, Weight: 6e6},
+			{Continent: "europe", Pass: zones.PassGlobal, Weight: 22e6},
+			{Continent: zones.NoContinent, Pass: zones.PassGlobal, Weight: 2e6},
+		}},
+		{Name: "jp", Continent: "asia", Imported: 10e6, ImportedFrom: []zones.ImportShare{
+			{Continent: "asia", Pass: zones.PassGlobal, Weight: 2e6},
+			{Continent: "europe", Pass: zones.PassGlobal, Weight: 8e6},
+		}},
+		{Name: "us", Continent: "north-america", Imported: 20e6, ImportedFrom: []zones.ImportShare{
+			{Continent: "europe", Pass: zones.PassGlobal, Weight: 20e6},
+		}},
+	}
+	_, table, found := strings.Cut(text(t, r), "Imports by source continent (IPv4), millions\n")
+	if !found {
+		t.Fatal("missing IPv4 imports table")
+	}
+	lines := strings.Split(table, "\n")
+	for i, want := range []string{
+		"continent imported own global asia europe north-america none",
+		"asia 40.0 20% 85% 8.0 30.0 0.0 2.0",
+		"north-america 20.0 0% 100% 0.0 20.0 0.0 0.0",
+	} {
+		if i >= len(lines) || strings.Join(strings.Fields(lines[i]), " ") != want {
+			t.Fatalf("imports table row %d: want %q in\n%s", i, want, table)
+		}
+	}
+}
+
+func TestTextImportsNone(t *testing.T) {
+	if out := text(t, sampleReport()); !strings.Contains(out, "Imports by source continent (IPv6), millions\n  none\n") {
+		t.Fatalf("missing empty IPv6 imports table in\n%s", out)
+	}
+}
+
+func TestTextNoNegativeZero(t *testing.T) {
+	r := sampleReport()
+	r.Results[0].Supply["de"] = zones.Supply{Idle: -1e-9}
+	r.Results[0].Supply["fr"] = zones.Supply{Idle: -1e-9}
+	r.Results[0].Supply[""] = zones.Supply{Idle: -0.1}
+	out := text(t, r)
+	if strings.Contains(out, "-0.0") || !strings.Contains(out, "-0.1") {
+		t.Fatalf("incorrect negative idle formatting in\n%s", out)
+	}
+}

@@ -14,9 +14,10 @@ type ZoneResult struct {
 	Name, Continent  string
 	Demand, Target   float64
 	MinServers       int
-	Native, Imported float64  // weight sums
-	Members          []Member // sorted by ServerID, weight > 0 only, one entry per server
-	Satisfied        bool     // Native+Imported >= Coverage×Target(1−eps) and len(Members) >= MinServers
+	Native, Imported float64       // weight sums
+	ImportedFrom     []ImportShare // sorted by source continent, then pass
+	Members          []Member      // sorted by ServerID, weight > 0 only, one entry per server
+	Satisfied        bool          // Native+Imported >= Coverage×Target(1−eps) and len(Members) >= MinServers
 }
 
 // Total is the zone's weight, native and imported.
@@ -30,14 +31,15 @@ type Supply struct {
 
 // Result is the allocation for one IP version.
 type Result struct {
-	IPVersion  IPVersion
-	Slot       int64
-	Capacity   float64 // C
-	Servers    int     // N
-	Residual   float64 // spare left after backfill
-	Countries  []ZoneResult
-	Continents map[string][]Member // members of each continent zone, full netspeed
-	Global     []Member            // members of "@", full netspeed
+	IPVersion    IPVersion
+	Slot         int64
+	Capacity     float64 // C
+	Servers      int     // N
+	Residual     float64 // spare left after backfill
+	Countries    []ZoneResult
+	AllCountries []Country           // includes countries without demand, sorted by name
+	Continents   map[string][]Member // members of each continent zone, full netspeed
+	Global       []Member            // members of "@", full netspeed
 
 	// Supply is keyed by country name, for every country with servers;
 	// servers in no country are under "". A server in several countries
@@ -107,8 +109,9 @@ type zoneState struct {
 	natives   []nativeOffer // server order
 	nativeSet map[int]bool
 
-	w       map[int]float64 // server index to weight
-	acct    map[int]float64 // account index to weight
+	w       map[int]float64    // server index to weight
+	placed  [2]map[int]float64 // imported weight by scope kind and server index
+	acct    map[int]float64    // account index to weight
 	total   float64
 	members int
 
@@ -337,15 +340,23 @@ func Allocate(in Input, cfg Config, slot int64) (Result, error) {
 
 	// Results.
 	res := Result{
-		IPVersion:  in.IPVersion,
-		Slot:       slot,
-		Capacity:   a.C,
-		Servers:    n,
-		Continents: make(map[string][]Member, len(in.Continents)),
+		IPVersion:    in.IPVersion,
+		Slot:         slot,
+		Capacity:     a.C,
+		Servers:      n,
+		AllCountries: slices.Clone(in.Countries),
+		Continents:   make(map[string][]Member, len(in.Continents)),
 	}
+	slices.SortFunc(res.AllCountries, func(a, b Country) int { return cmp.Compare(a.Name, b.Name) })
 	res.Residual = sumFloats(a.spare)
 	res.Supply = a.supply(demand)
+	type importSource struct {
+		continent string
+		pass      Pass
+	}
+	sources := make([][]string, len(servers))
 	for _, z := range a.zones {
+		imports := make(map[importSource]float64)
 		zr := ZoneResult{
 			Name:       z.name,
 			Continent:  z.continent,
@@ -358,20 +369,43 @@ func Allocate(in Input, cfg Config, slot int64) (Result, error) {
 			if w <= 0 {
 				continue
 			}
-			over := !z.nativeSet[i]
-			zr.Members = append(zr.Members, Member{
+			m := Member{
 				ServerID: servers[i].ID,
 				IP:       servers[i].IP,
 				Account:  servers[i].Account,
 				Weight:   w,
-				Imported: over,
-			})
-			if over {
+				Imported: !z.nativeSet[i],
+			}
+			if m.Imported {
 				zr.Imported += w
+				m.ByPass = make(map[Pass]float64, 2)
+				if weight := z.placed[kindContinent][i]; weight > 0 {
+					m.ByPass[PassContinent] = weight
+					imports[importSource{z.continent, PassContinent}] += weight
+				}
+				if weight := z.placed[kindGlobal][i]; weight > 0 {
+					m.ByPass[PassGlobal] = weight
+					if sources[i] == nil {
+						sources[i] = sourceContinents(servers[i], countryByName)
+					}
+					share := weight / float64(len(sources[i]))
+					for _, source := range sources[i] {
+						imports[importSource{source, PassGlobal}] += share
+					}
+				}
 			} else {
 				zr.Native += w
 			}
+			zr.Members = append(zr.Members, m)
 		}
+		for source, weight := range imports {
+			if weight > 0 {
+				zr.ImportedFrom = append(zr.ImportedFrom, ImportShare{source.continent, source.pass, weight})
+			}
+		}
+		slices.SortFunc(zr.ImportedFrom, func(a, b ImportShare) int {
+			return cmp.Or(cmp.Compare(a.Continent, b.Continent), cmp.Compare(a.Pass, b.Pass))
+		})
 		if err := CheckLimits(zr.Members, cfg.ServerLimit, cfg.AccountLimit, eps); err != nil {
 			return Result{}, fmt.Errorf("zone %s breaks a limit (bug): %w", z.name, err)
 		}
@@ -391,6 +425,18 @@ func Allocate(in Input, cfg Config, slot int64) (Result, error) {
 		}
 	}
 	return res, nil
+}
+
+func sourceContinents(s Server, countries map[string]Country) []string {
+	if len(s.Countries) == 0 {
+		return []string{NoContinent}
+	}
+	continents := make([]string, 0, len(s.Countries))
+	for _, c := range s.Countries {
+		continents = append(continents, countries[c].Continent)
+	}
+	slices.Sort(continents)
+	return slices.Compact(continents)
 }
 
 // supply splits each server's lent weight and idle spare between its
@@ -579,6 +625,13 @@ func (a *allocator) backfillScope(sc *scope) bool {
 		z.w, z.acct, z.total, z.members = z2.w, z2.acct, z2.total, z2.members
 		for i, u := range used {
 			a.spare[i] -= u
+			if !z.nativeSet[i] && u > 0 {
+				// Only the accepted fill contributes to the breakdown.
+				if z.placed[sc.kind] == nil {
+					z.placed[sc.kind] = make(map[int]float64)
+				}
+				z.placed[sc.kind][i] += u
+			}
 		}
 		if f2 < hi-z.tol {
 			z.sat.mark(sc.kind)

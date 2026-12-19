@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"slices"
 	"text/tabwriter"
 	"time"
@@ -122,7 +123,7 @@ func loadFactor(z zones.ZoneResult) string {
 
 func writeVersion(b *bytes.Buffer, r Report, res zones.Result) {
 	name := versionName(res.IPVersion)
-	fmt.Fprintf(b, "\n%s: capacity %.1f, servers %d, residual %.1f\n", name, res.Capacity, res.Servers, res.Residual)
+	fmt.Fprintf(b, "\n%s: capacity %.1f, servers %d, residual %.1f\n", name, displayWeight(res.Capacity), res.Servers, displayWeight(res.Residual))
 
 	countries := slices.Clone(res.Countries)
 	slices.SortFunc(countries, func(a, c zones.ZoneResult) int {
@@ -143,7 +144,7 @@ func writeVersion(b *bytes.Buffer, r Report, res zones.Result) {
 		}
 		s := res.Supply[z.Name]
 		fmt.Fprintf(tw, "%s\t%s\t%.1f\t%.1f\t%.1f\t%.1f\t%.1f\t%d\t%d\t%s\t%s\n",
-			z.Name, percent(z.Demand), z.Target, z.Native, z.Imported, s.Lent, s.Idle,
+			z.Name, percent(z.Demand), displayWeight(z.Target), displayWeight(z.Native), displayWeight(z.Imported), displayWeight(s.Lent), displayWeight(s.Idle),
 			len(z.Members), z.MinServers, loadFactor(z), status)
 	}
 	// Countries with servers but no demand only lend or sit idle.
@@ -166,9 +167,10 @@ func writeVersion(b *bytes.Buffer, r Report, res zones.Result) {
 		if label == "" {
 			label = "(none)"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t-\t-\t-\t%.1f\t%.1f\t-\t-\t-\t-\n", label, percent(0), s.Lent, s.Idle)
+		fmt.Fprintf(tw, "%s\t%s\t-\t-\t-\t%.1f\t%.1f\t-\t-\t-\t-\n", label, percent(0), displayWeight(s.Lent), displayWeight(s.Idle))
 	}
 	_ = tw.Flush()
+	writeImports(b, name, res)
 
 	fmt.Fprintf(b, "\nImported servers (%s)\n", name)
 	found := false
@@ -185,7 +187,7 @@ func writeVersion(b *bytes.Buffer, r Report, res zones.Result) {
 		found = true
 		fmt.Fprintf(b, "  %s:\n", z.Name)
 		for _, m := range imported {
-			fmt.Fprintf(b, "    server %d  %s  account %s  weight %.1f\n", m.ServerID, m.IP, m.Account, m.Weight)
+			fmt.Fprintf(b, "    server %d  %s  account %s  weight %.1f\n", m.ServerID, m.IP, m.Account, displayWeight(m.Weight))
 		}
 	}
 	if !found {
@@ -200,7 +202,7 @@ func writeVersion(b *bytes.Buffer, r Report, res zones.Result) {
 		}
 		found = true
 		fmt.Fprintf(b, "  %s: capacity %.1f of target %.1f (%s), %d of %d servers\n",
-			z.Name, z.Total(), z.Target, shareOfTarget(z), len(z.Members), z.MinServers)
+			z.Name, displayWeight(z.Total()), displayWeight(z.Target), shareOfTarget(z), len(z.Members), z.MinServers)
 	}
 	if !found {
 		b.WriteString("  none\n")
@@ -229,4 +231,62 @@ func shareOfTarget(z zones.ZoneResult) string {
 		return "no target"
 	}
 	return fmt.Sprintf("%.0f%%", z.Total()/z.Target*100)
+}
+
+func displayWeight(w float64) float64 {
+	if math.Abs(w) < 0.05 {
+		return 0
+	}
+	return w
+}
+
+func writeImports(b *bytes.Buffer, name string, res zones.Result) {
+	type continentImports struct {
+		name          string
+		total, global float64
+		from          map[string]float64
+	}
+	byContinent := make(map[string]*continentImports)
+	for _, z := range res.Countries {
+		if z.Imported <= 0 {
+			continue
+		}
+		row := byContinent[z.Continent]
+		if row == nil {
+			row = &continentImports{name: z.Continent, from: make(map[string]float64)}
+			byContinent[z.Continent] = row
+		}
+		row.total += z.Imported
+		for _, share := range z.ImportedFrom {
+			row.from[share.Continent] += share.Weight
+			if share.Pass == zones.PassGlobal {
+				row.global += share.Weight
+			}
+		}
+	}
+
+	fmt.Fprintf(b, "\nImports by source continent (%s), millions\n", name)
+	if len(byContinent) == 0 {
+		b.WriteString("  none\n")
+		return
+	}
+	rows := slices.SortedFunc(maps.Values(byContinent), func(a, b *continentImports) int {
+		return cmp.Or(cmp.Compare(b.total, a.total), cmp.Compare(a.name, b.name))
+	})
+	sources := append(slices.Sorted(maps.Keys(res.Continents)), zones.NoContinent)
+	tw := tabwriter.NewWriter(b, 0, 0, 2, ' ', 0)
+	fmt.Fprint(tw, "continent\timported\town\tglobal")
+	for _, source := range sources {
+		fmt.Fprintf(tw, "\t%s", source)
+	}
+	fmt.Fprintln(tw)
+	for _, row := range rows {
+		fmt.Fprintf(tw, "%s\t%.1f\t%.0f%%\t%.0f%%",
+			row.name, row.total/1e6, 100*row.from[row.name]/row.total, 100*row.global/row.total)
+		for _, source := range sources {
+			fmt.Fprintf(tw, "\t%.1f", row.from[source]/1e6)
+		}
+		fmt.Fprintln(tw)
+	}
+	_ = tw.Flush()
 }

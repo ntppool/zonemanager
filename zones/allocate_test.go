@@ -673,6 +673,7 @@ func TestAllocateRandomInputs(t *testing.T) {
 			t.Fatalf("seed %d: %v", seed, err)
 		}
 		assertAccounting(t, res)
+		assertImportBreakdown(t, res)
 		for _, z := range res.Countries {
 			seen := map[int64]bool{}
 			for _, m := range z.Members {
@@ -680,6 +681,107 @@ func TestAllocateRandomInputs(t *testing.T) {
 					t.Fatalf("seed %d zone %s: bad member %+v", seed, z.Name, m)
 				}
 				seen[m.ServerID] = true
+			}
+		}
+	}
+}
+
+func TestImportsBySourceAndPass(t *testing.T) {
+	tests := []struct {
+		name      string
+		countries []Country
+		servers   []Server
+		want      []ImportShare
+	}{
+		{
+			"both passes",
+			[]Country{ctry("y", "asia", 0), ctry("x", "europe", 0)},
+			[]Server{srv(1, 40, "a1", "y"), srv(2, 160, "a2", "x")},
+			[]ImportShare{{"asia", PassContinent, 40}, {"europe", PassGlobal, 50}},
+		},
+		{
+			"continent pass uses its own continent",
+			[]Country{ctry("y", "asia", 0), ctry("x", "europe", 0)},
+			[]Server{srv(1, 200, "a1", "x", "y")},
+			[]ImportShare{{"asia", PassContinent, 90}},
+		},
+		{
+			"global pass splits distinct country continents",
+			[]Country{ctry("w", "africa", 0), ctry("x", "europe", 0), ctry("y", "europe", 0)},
+			[]Server{srv(1, 200, "a1", "w", "x", "y")},
+			[]ImportShare{{"africa", PassGlobal, 45}, {"europe", PassGlobal, 45}},
+		},
+		{"server has no country", nil, []Server{srv(1, 200, "a1")}, []ImportShare{{NoContinent, PassGlobal, 90}}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			in := input(append(tc.countries, ctry("a", "asia", 0.5)), tc.servers...)
+			for i := range in.Servers {
+				in.Servers[i].Continents = nil
+			}
+			res := mustAllocate(t, in, testConfig(), 0)
+			got := zoneOf(t, res, "a").ImportedFrom
+			if len(got) != len(tc.want) {
+				t.Fatalf("import shares = %v, want %v", got, tc.want)
+			}
+			for i, want := range tc.want {
+				if got[i].Continent != want.Continent || got[i].Pass != want.Pass || math.Abs(got[i].Weight-want.Weight) > 1e-6 {
+					t.Errorf("share %d = %+v, want %+v", i, got[i], want)
+				}
+			}
+			assertImportBreakdown(t, res)
+		})
+	}
+}
+
+func TestImportedMemberReceivesWeightFromBothPasses(t *testing.T) {
+	in := input([]Country{ctry("a", "asia", 0.5), ctry("y", "asia", 0), ctry("x", "europe", 0)},
+		srv(1, 20, "a1", "y"), srv(2, 100, "a2", "y"), srv(3, 80, "a3", "x"))
+	res := mustAllocate(t, in, limited(testConfig(), 0.5, 1), 0)
+	a := zoneOf(t, res, "a")
+	for _, member := range a.Members {
+		if member.ServerID == 2 && member.ByPass[PassContinent] > 0 && member.ByPass[PassGlobal] > 0 {
+			assertImportBreakdown(t, res)
+			return
+		}
+	}
+	t.Fatalf("expected server 2 to receive weight from both passes: %+v", a.Members)
+}
+
+func TestAllCountriesListsZeroDemand(t *testing.T) {
+	in := input([]Country{ctry("b", "asia", 0.5), ctry("a", "asia", 0)}, srv(1, 200, "a1", "b"))
+	res := mustAllocate(t, in, testConfig(), 0)
+	if len(res.AllCountries) != 2 || res.AllCountries[0] != in.Countries[1] || res.AllCountries[1] != in.Countries[0] {
+		t.Errorf("all countries = %+v, want a and b in name order", res.AllCountries)
+	}
+	if len(res.Countries) != 1 || res.Countries[0].Name != "b" {
+		t.Errorf("allocated countries = %+v, want only b", res.Countries)
+	}
+}
+
+func assertImportBreakdown(t *testing.T, res Result) {
+	t.Helper()
+	for _, z := range res.Countries {
+		var total float64
+		for _, share := range z.ImportedFrom {
+			total += share.Weight
+			if share.Weight <= 0 || (share.Pass == PassContinent && share.Continent != z.Continent) {
+				t.Errorf("%s: invalid import share %+v", z.Name, share)
+			}
+		}
+		if math.Abs(total-z.Imported) > 1e-9*max(1, z.Imported) {
+			t.Errorf("%s: import shares total %g, want %g", z.Name, total, z.Imported)
+		}
+		for _, m := range z.Members {
+			if !m.Imported {
+				if m.ByPass != nil {
+					t.Errorf("%s: native member %d has pass weights %v", z.Name, m.ServerID, m.ByPass)
+				}
+				continue
+			}
+			total := m.ByPass[PassContinent] + m.ByPass[PassGlobal]
+			if math.Abs(total-m.Weight) > 1e-9*max(1, m.Weight) {
+				t.Errorf("%s: member %d pass weights total %g, want %g", z.Name, m.ServerID, total, m.Weight)
 			}
 		}
 	}

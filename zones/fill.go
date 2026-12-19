@@ -14,7 +14,8 @@ type Member struct {
 	IP       string
 	Account  string
 	Weight   float64
-	Imported bool // the server isn't native to the zone
+	Imported bool             // the server isn't native to the zone
+	ByPass   map[Pass]float64 `json:",omitempty"` // imported weight by backfill pass
 }
 
 // offer is capacity a server offers to one zone.

@@ -74,3 +74,21 @@ func DefaultConfig() Config {
 		SlotLength:       15 * time.Minute,
 	}
 }
+
+// Pass is the backfill pass that placed imported weight.
+type Pass string
+
+const (
+	PassContinent Pass = "continent"
+	PassGlobal    Pass = "global"
+)
+
+// NoContinent is the source continent of a server in no country.
+const NoContinent = "none"
+
+// ImportShare is imported weight from one source continent, placed by one pass.
+type ImportShare struct {
+	Continent string
+	Pass      Pass
+	Weight    float64
+}

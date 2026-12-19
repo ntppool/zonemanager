@@ -10,6 +10,7 @@ import (
 
 // metrics are the server's Prometheus metrics.
 type metrics struct {
+	alloc              *allocCollector
 	builds             *prometheus.CounterVec
 	duration           prometheus.Histogram
 	lastSuccess        prometheus.Gauge
@@ -25,6 +26,7 @@ type metrics struct {
 // newMetrics creates the metrics and registers them on reg.
 func newMetrics(reg prometheus.Registerer) *metrics {
 	m := &metrics{
+		alloc: newAllocCollector(),
 		builds: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "zonemanager_builds_total",
 			Help: "Zone builds by outcome.",
@@ -67,7 +69,7 @@ func newMetrics(reg prometheus.Registerer) *metrics {
 		}, []string{"ip_version"}),
 	}
 	reg.MustRegister(m.builds, m.duration, m.lastSuccess, m.serial, m.bytes,
-		m.demandFromSnapshot, m.demandFetched, m.servers, m.zones, m.unsatisfied)
+		m.demandFromSnapshot, m.demandFetched, m.servers, m.zones, m.unsatisfied, m.alloc)
 	// Create both series at 0 so the first failure after a start shows
 	// as an increase.
 	m.builds.WithLabelValues("ok")
@@ -77,6 +79,7 @@ func newMetrics(reg prometheus.Registerer) *metrics {
 
 // record sets the gauges from a successful build at now.
 func (m *metrics) record(res buildResult, now time.Time) {
+	m.alloc.set(res.Report.Results)
 	m.lastSuccess.Set(float64(now.Unix()))
 	m.serial.Set(float64(res.Serial))
 	m.bytes.Set(float64(res.Bytes))
