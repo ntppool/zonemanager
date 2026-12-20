@@ -12,6 +12,7 @@
         "ns2.example.org.": null
       }
     },
+    "_small": {},
     "time": {
       "a": [
         [
@@ -40,6 +41,7 @@
         }
       ]
     },
+    "time._small": {},
     "time._small.africa": {
       "a": [
         [

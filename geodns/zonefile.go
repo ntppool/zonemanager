@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 
+	gdcountries "github.com/abh/geodns/v3/countries"
 	gdzones "github.com/abh/geodns/v3/zones"
 
 	"go.ntppool.org/zonemanager/zones"
@@ -34,6 +35,8 @@ const (
 	globalLabel = "time"
 	aliasLabel  = "time.gb"
 	aliasTarget = "time.uk"
+	// sharedParent is the parent of every shared zone label.
+	sharedParent = globalLabel + "." + "_small"
 )
 
 // Options configures Build.
@@ -117,7 +120,7 @@ func Build(results []zones.Result, opt Options) ([]byte, error) {
 		}
 
 		for _, c := range slices.Sorted(maps.Keys(r.Continents)) {
-			label := globalLabel + "." + c
+			label := strings.ToLower(globalLabel + "." + c)
 			recs, err := records(v, r.Continents[c])
 			if err != nil {
 				return nil, fmt.Errorf("label %s: %w", label, err)
@@ -131,7 +134,7 @@ func Build(results []zones.Result, opt Options) ([]byte, error) {
 		}
 
 		for _, z := range r.Countries {
-			label := globalLabel + "." + z.Name
+			label := strings.ToLower(globalLabel + "." + z.Name)
 			recs, err := records(v, z.Members)
 			if err != nil {
 				return nil, fmt.Errorf("label %s: %w", label, err)
@@ -152,8 +155,8 @@ func Build(results []zones.Result, opt Options) ([]byte, error) {
 	generated := make(map[string]string) // generated alias label → its target
 
 	for _, country := range slices.Sorted(maps.Keys(opt.Shared)) {
-		label := globalLabel + "." + country
-		target := globalLabel + "." + opt.Shared[country]
+		label := strings.ToLower(globalLabel + "." + country)
+		target := strings.ToLower(globalLabel + "." + opt.Shared[country])
 		if _, taken := labels[label]; taken {
 			return nil, fmt.Errorf("label %q is both generated and an alias of shared zone %q", label, target)
 		}
@@ -189,6 +192,22 @@ func Build(results []zones.Result, opt Options) ([]byte, error) {
 
 	if err := mergeStatic(labels, opt.Static, generated); err != nil {
 		return nil, err
+	}
+
+	// GeoDNS creates the suffix parents of a label (_small.africa for
+	// time._small.africa) but not the prefix ones. An ANY query for
+	// time._small or _small that targets the shared label then makes
+	// GeoDNS v3.4.1 dereference a missing label, so write both as empty
+	// labels where nothing else is there.
+	for label := range labels {
+		if strings.HasPrefix(label, sharedParent+".") {
+			for _, parent := range []string{sharedParent, strings.TrimPrefix(sharedParent, globalLabel+".")} {
+				if _, ok := labels[parent]; !ok {
+					labels[parent] = map[string]any{}
+				}
+			}
+			break
+		}
 	}
 
 	if err := checkAliases(labels); err != nil {
@@ -421,7 +440,9 @@ func checkReadable(origin, path string) error {
 // firstAliasTarget decodes the value of an alias record: a Go string for a
 // generated alias, or the JSON GeoDNS accepts for a static one, a string
 // or a nonempty array of strings. GeoDNS follows the first element only,
-// so that is what it returns, with the case as written.
+// so that is what it returns, with the case as written. JSON null, alone
+// or in the array, is refused: GeoDNS skips a null alias and fails to read
+// an array that holds one.
 func firstAliasTarget(v any) (string, error) {
 	var raw json.RawMessage
 	switch val := v.(type) {
@@ -432,45 +453,72 @@ func firstAliasTarget(v any) (string, error) {
 	default:
 		return "", fmt.Errorf("alias value of type %T", v)
 	}
-	var one string
-	if err := json.Unmarshal(raw, &one); err == nil {
-		return one, nil
+	var decoded any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		return "", fmt.Errorf("alias value %s: %w", raw, err)
 	}
-	var many []string
-	if err := json.Unmarshal(raw, &many); err != nil {
-		return "", fmt.Errorf("alias value %s is not a string or an array of strings", raw)
+	switch val := decoded.(type) {
+	case string:
+		return val, nil
+	case []any:
+		if len(val) == 0 {
+			return "", errors.New("alias value is an empty array")
+		}
+		for _, e := range val {
+			if _, ok := e.(string); !ok {
+				return "", fmt.Errorf("alias value %s is not an array of strings", raw)
+			}
+		}
+		return val[0].(string), nil
 	}
-	if len(many) == 0 {
-		return "", errors.New("alias value is an empty array")
-	}
-	return many[0], nil
+	return "", fmt.Errorf("alias value %s is not a string or an array of strings", raw)
 }
 
 // aliasCandidates returns the labels an alias to target can land on.
 // GeoDNS searches the target with each of the client's targets
-// (country, continent) appended, then the target itself. The check
-// takes the target and every label one name component longer that
-// starts with the target, a slight overapproximation. For the apex
+// (country, continent) appended, then the target itself. For loop
+// detection (reachable false) the check takes the target and every label
+// one name component longer that starts with the target, a slight
+// overapproximation. To decide whether the alias resolves at all
+// (reachable true) it counts only the target and the target with a
+// country or continent name GeoDNS targets clients with. For the apex
 // GeoDNS searches the bare country and continent names, so the
-// candidates are the apex and every label of one component.
-func aliasCandidates(labels labelSet, target string) []string {
+// candidates are the apex and the labels of one component.
+func aliasCandidates(labels labelSet, target string, reachable bool) []string {
 	var out []string
 	for label := range labels {
+		var rest string
 		switch {
 		case label == target:
 			out = append(out, label)
+			continue
 		case target == "":
-			if !strings.Contains(label, ".") {
-				out = append(out, label)
-			}
+			rest = label
 		case strings.HasPrefix(label, target+"."):
-			if !strings.Contains(label[len(target)+1:], ".") {
-				out = append(out, label)
-			}
+			rest = label[len(target)+1:]
+		default:
+			continue
 		}
+		if strings.Contains(rest, ".") {
+			continue
+		}
+		if reachable && !isTargetName(rest) {
+			continue
+		}
+		out = append(out, label)
 	}
 	slices.Sort(out)
 	return out
+}
+
+// isTargetName reports whether GeoDNS can target a client with name: a
+// country code or a continent name it knows.
+func isTargetName(name string) bool {
+	if _, ok := gdcountries.CountryContinent[name]; ok {
+		return true
+	}
+	_, ok := gdcountries.ContinentCountries[name]
+	return ok
 }
 
 // checkAliases reports alias loops, aliases that reach no label, and
@@ -509,12 +557,10 @@ func checkAliases(labels labelSet) error {
 		}()
 
 		target := targets[label]
-		cands := aliasCandidates(labels, target)
-		if len(cands) == 0 {
-			errs = append(errs, fmt.Errorf("label %s is an alias of %s, which matches no label", display(label), display(target)))
-			return
+		if len(aliasCandidates(labels, target, true)) == 0 {
+			errs = append(errs, fmt.Errorf("label %s is an alias of %s, which matches no label a client can be sent to", display(label), display(target)))
 		}
-		for _, c := range cands {
+		for _, c := range aliasCandidates(labels, target, false) {
 			if i := slices.Index(path, c); i >= 0 {
 				var loop []string
 				for _, l := range path[i:] {

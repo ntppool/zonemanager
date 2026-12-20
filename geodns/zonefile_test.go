@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -292,6 +293,15 @@ func TestBuildLoadsInGeoDNS(t *testing.T) {
 	}
 	if l, ty := first("time.km", []string{"de", "europe", "@"}, dns.TypeMF, dns.TypeA); l != "time._small.africa" || ty != dns.TypeA {
 		t.Errorf("A for time.km from de: label %q type %d, want time._small.africa A", l, ty)
+	}
+	// GeoDNS creates suffix parents of a label, not prefix ones; an ANY
+	// query that targets time._small.africa needs time._small to exist.
+	for _, name := range []string{"time._small", "_small"} {
+		for _, m := range zone.FindLabels(name, []string{"km", "africa", "@"}, []uint16{dns.TypeANY}) {
+			if m.Label == nil {
+				t.Errorf("ANY for %q from km matched a nil label", name)
+			}
+		}
 	}
 	if l, ty := first("", []string{"@"}, dns.TypeNS); l != "" || ty != dns.TypeNS {
 		t.Errorf("apex NS: label %q type %d", l, ty)
@@ -826,6 +836,25 @@ func TestBuildStaticAliasForms(t *testing.T) {
 			static:  map[string]map[string]json.RawMessage{"www": {"alias": json.RawMessage(`"nowhere"`)}},
 			wantErr: "nowhere",
 		},
+		"null": {
+			static:  map[string]map[string]json.RawMessage{"foo.bar": {"alias": json.RawMessage(`null`)}},
+			wantErr: "foo.bar",
+		},
+		"array of null": {
+			static:  map[string]map[string]json.RawMessage{"www": {"alias": json.RawMessage(`[null]`)}},
+			wantErr: "www",
+		},
+		"array with a null": {
+			static:  map[string]map[string]json.RawMessage{"www": {"alias": json.RawMessage(`["time", null]`)}},
+			wantErr: "www",
+		},
+		"target reachable only through a child no client targets": {
+			static: map[string]map[string]json.RawMessage{
+				"www":        {"alias": json.RawMessage(`"foo"`)},
+				"foo.backup": {"txt": json.RawMessage(`"x"`)},
+			},
+			wantErr: "foo",
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			opt := testOptions()
@@ -896,6 +925,28 @@ func TestCheckAliases(t *testing.T) {
 			labels:  labelSet{"www": alias(json.RawMessage(`5`)), "time": a},
 			wantErr: "www",
 		},
+		"unreachable child only": {
+			labels:  labelSet{"www": alias("foo"), "foo.backup": a},
+			wantErr: "foo",
+		},
+		"country child": {
+			labels: labelSet{"www": alias("foo"), "foo.km": a},
+		},
+		"apex target resolves through a country label": {
+			labels: labelSet{"x.y": alias(""), "km": a},
+		},
+		"raw null": {
+			labels:  labelSet{"foo.bar": alias(json.RawMessage(`null`)), "": map[string]any{"ns": nil}},
+			wantErr: "foo.bar",
+		},
+		"raw array of null": {
+			labels:  labelSet{"www": alias(json.RawMessage(`[null]`)), "time": a},
+			wantErr: "www",
+		},
+		"raw array with a null": {
+			labels:  labelSet{"www": alias(json.RawMessage(`["time", null]`)), "time": a},
+			wantErr: "www",
+		},
 		"case is kept": {
 			labels:  labelSet{"www": alias("Time"), "time": a},
 			wantErr: "Time",
@@ -910,5 +961,76 @@ func TestCheckAliases(t *testing.T) {
 				t.Errorf("err = %v, want one containing %q", err, tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestBuildSharedParentLabels(t *testing.T) {
+	opt := sharedOptions()
+	opt.Static = map[string]map[string]json.RawMessage{"_small": {"txt": json.RawMessage(`"keep"`)}}
+	out, err := Build(sampleResults(), opt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	z := parse(t, out)
+	if l, ok := z.Data["time._small"]; !ok || len(l) != 0 {
+		t.Errorf("time._small = %v (present %v), want an empty label", l, ok)
+	}
+	if got := string(z.Data["_small"]["txt"]); got != `"keep"` {
+		t.Errorf("_small txt = %s, want the static record kept", got)
+	}
+
+	// No shared zone label, no parents.
+	res := sampleResults()
+	for i := range res {
+		res[i].Countries = slices.DeleteFunc(res[i].Countries, func(c zones.ZoneResult) bool { return c.Name == "_small.africa" })
+	}
+	out, err = Build(res, testOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	z = parse(t, out)
+	for _, l := range []string{"time._small", "_small"} {
+		if _, ok := z.Data[l]; ok {
+			t.Errorf("label %s written without a shared zone", l)
+		}
+	}
+}
+
+func TestBuildLowercasesGeneratedNames(t *testing.T) {
+	members := []zones.Member{member(20, "203.0.113.20", "a6", 10), member(21, "203.0.113.21", "a7", 10)}
+	res := []zones.Result{
+		{
+			IPVersion:  zones.V4,
+			Servers:    2,
+			Countries:  []zones.ZoneResult{{Name: "_small.Africa", Continent: "Africa", Members: members}},
+			Continents: map[string][]zones.Member{"Africa": members},
+		},
+		{IPVersion: zones.V6},
+	}
+	opt := testOptions()
+	opt.Shared = map[string]string{"KM": "_small.Africa"}
+	out, err := Build(res, opt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	z := parse(t, out)
+	for label := range z.Data {
+		if label != strings.ToLower(label) {
+			t.Errorf("label %q is not lowercase", label)
+		}
+	}
+	if got := string(z.Data["time.km"]["alias"]); got != `"time._small.africa"` {
+		t.Errorf("time.km alias = %s, want \"time._small.africa\"", got)
+	}
+	for _, l := range []string{"time._small.africa", "time.africa"} {
+		if _, ok := z.Data[l]["a"]; !ok {
+			t.Errorf("%s has no a records", l)
+		}
+	}
+
+	// The static check sees the lowercased member label.
+	opt.Static = map[string]map[string]json.RawMessage{"time.km": {"txt": json.RawMessage(`"x"`)}}
+	if _, err := Build(res, opt); err == nil || !strings.Contains(err.Error(), "time.km") {
+		t.Errorf("static on time.km with member KM: err = %v, want one naming time.km", err)
 	}
 }
