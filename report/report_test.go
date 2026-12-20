@@ -268,7 +268,8 @@ func TestTextSharedZones(t *testing.T) {
 func TestTextSharedZonesWrapsAndSortsMembers(t *testing.T) {
 	r := sharedReport()
 	var ms []smallzones.Member
-	for i := range 20 {
+	// Reverse name order, so the output order comes from the sort.
+	for i := 19; i >= 0; i-- {
 		ms = append(ms, smallzones.Member{
 			Name:   string(rune('a'+i)) + "x",
 			Demand: map[zones.IPVersion]float64{zones.V4: 0.00001},

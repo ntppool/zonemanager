@@ -295,7 +295,7 @@ func sharedMetricsFixture() ([]zones.Result, []smallzones.Zone) {
 
 func near(t *testing.T, what string, got float64, ok bool, want float64) {
 	t.Helper()
-	if !ok || math.Abs(got-want) > 1e-9 {
+	if !ok || !(math.Abs(got-want) <= 1e-9) {
 		t.Errorf("%s = %g (present %v), want %g", what, got, ok, want)
 	}
 }

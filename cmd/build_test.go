@@ -1,10 +1,16 @@
 package cmd
 
 import (
+	"context"
 	"maps"
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
+	"go.ntppool.org/zonemanager/dbinput"
 	"go.ntppool.org/zonemanager/report"
 	"go.ntppool.org/zonemanager/smallzones"
 	"go.ntppool.org/zonemanager/zones"
@@ -62,5 +68,38 @@ func TestSharedAliasesSkipsEmptyZone(t *testing.T) {
 	}
 	if len(skipped) != 0 {
 		t.Errorf("no IPv6 servers: skipped = %v, want none", skipped)
+	}
+}
+
+func TestSharedAliasesNoServersAnywhere(t *testing.T) {
+	rep := report.Report{
+		Time:   time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC),
+		Shared: []smallzones.Zone{sharedZone("africa", "km", "sn")},
+		Results: []zones.Result{
+			{IPVersion: zones.V4, Countries: []zones.ZoneResult{{Name: "_small.africa"}}},
+			{IPVersion: zones.V6, Countries: []zones.ZoneResult{{Name: "_small.africa"}}},
+		},
+	}
+	aliases, skipped := sharedAliases(rep)
+	if len(aliases) != 0 {
+		t.Errorf("aliases = %v, want none", aliases)
+	}
+	if !slices.Equal(skipped, []string{"_small.africa"}) {
+		t.Errorf("skipped = %v, want [_small.africa]", skipped)
+	}
+
+	// The writer still publishes the zone, without the aliases.
+	z := ZoneFlags{Origin: "example.org", OutDir: t.TempDir(), NS: []string{"ns1.example.org."}}
+	res, err := z.write(context.Background(), rep, dbinput.Inputs{TTL: 120},
+		zones.Config{ServerLimit: 0.15, AccountLimit: 0.2}, nil)
+	if err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(z.OutDir, "example.org.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Bytes == 0 || strings.Contains(string(data), "time.km") {
+		t.Errorf("zone file has time.km or is empty:\n%s", data)
 	}
 }

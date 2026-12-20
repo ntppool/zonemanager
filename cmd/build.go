@@ -38,7 +38,7 @@ func (z *ZoneFlags) write(ctx context.Context, rep report.Report, in dbinput.Inp
 	serial := rep.Time.Unix()
 	aliases, skipped := sharedAliases(rep)
 	for _, name := range skipped {
-		slog.WarnContext(ctx, "shared zone has no servers in an IP version; its countries fall back to the continent", "zone", name)
+		slog.WarnContext(ctx, "shared zone left without servers; its countries fall back to the continent", "zone", name)
 	}
 	data, err := geodns.Build(rep.Results, geodns.Options{
 		Origin:       z.Origin,
@@ -63,23 +63,25 @@ func (z *ZoneFlags) write(ctx context.Context, rep report.Report, in dbinput.Inp
 }
 
 // sharedAliases returns geodns.Options.Shared for rep: each member of a
-// shared zone that has members in every version whose result has servers.
-// skipped names the zones left out. Their countries get no alias and fall
-// back to the continent label, as a country zone without members does.
+// shared zone that has members in every version whose result has servers,
+// when at least one version has servers. skipped names the zones left
+// out. Their countries get no alias and fall back to the continent label,
+// as a country zone without members does.
 func sharedAliases(rep report.Report) (aliases map[string]string, skipped []string) {
 	var kept []smallzones.Zone
 	for _, z := range rep.Shared {
-		filled := true
+		filled, served := true, false
 		for _, r := range rep.Results {
 			if r.Servers == 0 {
 				continue
 			}
+			served = true
 			if zr, ok := r.Zone(z.Name); !ok || len(zr.Members) == 0 {
 				filled = false
 				break
 			}
 		}
-		if filled {
+		if filled && served {
 			kept = append(kept, z)
 		} else {
 			skipped = append(skipped, z.Name)

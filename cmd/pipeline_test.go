@@ -59,7 +59,7 @@ func TestAllocateVersionsShared(t *testing.T) {
 	}
 	for _, m := range shared[0].Members {
 		for v, want := range wantDemand {
-			if got := m.Demand[v]; math.Abs(got-want[m.Name]) > 1e-12 {
+			if got := m.Demand[v]; !(math.Abs(got-want[m.Name]) <= 1e-12) {
 				t.Errorf("%s %s demand %g, want %g", m.Name, v, got, want[m.Name])
 			}
 		}
@@ -72,7 +72,7 @@ func TestAllocateVersionsShared(t *testing.T) {
 		z, ok := r.Zone("_small.africa")
 		if !ok {
 			t.Errorf("%s: no zone _small.africa", r.IPVersion)
-		} else if math.Abs(z.Demand-0.0003) > 1e-12 {
+		} else if !(math.Abs(z.Demand-0.0003) <= 1e-12) {
 			t.Errorf("%s: _small.africa demand %g, want 0.0003", r.IPVersion, z.Demand)
 		}
 		for _, name := range []string{"km", "sn"} {
