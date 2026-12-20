@@ -47,11 +47,11 @@ func (c *ServerCmd) Validate() error {
 func (c *ServerCmd) Run(ctx context.Context) error {
 	// Check the settings and read the static records before starting;
 	// these don't change while the server runs.
-	static, err := c.prepare()
+	cfg, err := c.validConfig()
 	if err != nil {
 		return err
 	}
-	cfg, err := c.validConfig()
+	static, err := c.prepare()
 	if err != nil {
 		return err
 	}
@@ -75,7 +75,7 @@ func (c *ServerCmd) Run(ctx context.Context) error {
 		if err != nil {
 			return buildResult{}, err
 		}
-		rep, in, err := allocate(ctx, q, shares, source, t, cfg)
+		rep, in, err := allocate(ctx, q, shares, source, t, cfg, c.SharedZoneDemand)
 		if err != nil {
 			return buildResult{}, err
 		}

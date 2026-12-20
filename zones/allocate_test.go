@@ -90,13 +90,11 @@ func mustAllocate(t *testing.T, in Input, cfg Config, slot int64) Result {
 
 func zoneOf(t *testing.T, res Result, name string) ZoneResult {
 	t.Helper()
-	for _, z := range res.Countries {
-		if z.Name == name {
-			return z
-		}
+	z, ok := res.Zone(name)
+	if !ok {
+		t.Fatalf("no zone %q in the result", name)
 	}
-	t.Fatalf("no zone %q in the result", name)
-	return ZoneResult{}
+	return z
 }
 
 func weightOf(z ZoneResult, id int64) float64 {

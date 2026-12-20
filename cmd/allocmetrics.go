@@ -1,12 +1,14 @@
 package cmd
 
 import (
+	"log/slog"
 	"maps"
 	"slices"
 	"sync/atomic"
 
 	"github.com/prometheus/client_golang/prometheus"
 
+	"go.ntppool.org/zonemanager/smallzones"
 	"go.ntppool.org/zonemanager/zones"
 )
 
@@ -26,6 +28,7 @@ var (
 	zoneMembers    = allocDesc("zone_members", "Number of servers assigned to the country zone.", zoneLabels...)
 	zoneMinServers = allocDesc("zone_min_servers", "Minimum server count for the country zone.", zoneLabels...)
 	zoneSatisfied  = allocDesc("zone_satisfied", "1 when the country zone meets its coverage and server minimum or has no demand, else 0.", zoneLabels...)
+	zoneShared     = allocDesc("zone_shared", "1 when the country is served by its continent's shared zone, else 0.", zoneLabels...)
 	countryLent    = allocDesc("country_lent_weight", "Weight lent to other zones by servers attributed to this country.", countryLabels...)
 	countryIdle    = allocDesc("country_idle_weight", "Spare weight left after backfill attributed to this country.", countryLabels...)
 )
@@ -39,7 +42,7 @@ func newAllocCollector() *allocCollector { return &allocCollector{} }
 
 func (c *allocCollector) Describe(ch chan<- *prometheus.Desc) {
 	for _, desc := range []*prometheus.Desc{
-		zoneDemand, zoneTarget, zoneNative, zoneImported, zoneMembers, zoneMinServers, zoneSatisfied,
+		zoneDemand, zoneTarget, zoneNative, zoneImported, zoneMembers, zoneMinServers, zoneSatisfied, zoneShared,
 		countryLent, countryIdle,
 	} {
 		ch <- desc
@@ -54,7 +57,15 @@ func (c *allocCollector) Collect(ch chan<- prometheus.Metric) {
 	}
 }
 
-func (c *allocCollector) set(results []zones.Result) {
+// set replaces the exported snapshot. A shared zone in AllCountries is
+// exported as its member countries, each with the zone's target, native
+// and imported weight scaled by the member's share of the zone's demand;
+// the member and minimum server counts are the whole zone's, repeated on
+// every member. No series is named after the shared zone. If a shared
+// zone has no demand in a version, nothing is stored and the last good
+// snapshot stays.
+func (c *allocCollector) set(results []zones.Result, shared []smallzones.Zone) {
+	sharedByName := smallzones.ByName(shared)
 	var snapshot []prometheus.Metric
 	add := func(desc *prometheus.Desc, value float64, labels ...string) {
 		snapshot = append(snapshot, prometheus.MustNewConstMetric(desc, prometheus.GaugeValue, value, labels...))
@@ -69,19 +80,26 @@ func (c *allocCollector) set(results []zones.Result) {
 		for _, zone := range result.Countries {
 			allocated[zone.Name] = zone
 		}
-		for _, country := range result.AllCountries {
-			zone, hasAllocation := allocated[country.Name]
-			satisfied := 0.0
-			if !hasAllocation || zone.Satisfied {
-				satisfied = 1
+
+		// emit writes the series of one country. scale is the country's
+		// share of the zone result: 1 for an ordinary country.
+		emit := func(name, continent string, zone zones.ZoneResult, demand, scale float64,
+			satisfied bool, supply zones.Supply, isShared bool,
+		) {
+			satisfiedValue, sharedValue := 0.0, 0.0
+			if satisfied {
+				satisfiedValue = 1
 			}
-			name, continent := country.Name, country.Continent
-			add(zoneDemand, zone.Demand, v, name, continent)
-			add(zoneTarget, zone.Target, v, name, continent)
-			add(zoneNative, zone.Native, v, name, continent)
+			if isShared {
+				sharedValue = 1
+			}
+			add(zoneDemand, demand, v, name, continent)
+			add(zoneTarget, zone.Target*scale, v, name, continent)
+			add(zoneNative, zone.Native*scale, v, name, continent)
 			add(zoneMembers, float64(len(zone.Members)), v, name, continent)
 			add(zoneMinServers, float64(zone.MinServers), v, name, continent)
-			add(zoneSatisfied, satisfied, v, name, continent)
+			add(zoneSatisfied, satisfiedValue, v, name, continent)
+			add(zoneShared, sharedValue, v, name, continent)
 
 			type importSource struct {
 				continent string
@@ -89,16 +107,36 @@ func (c *allocCollector) set(results []zones.Result) {
 			}
 			imported := make(map[importSource]float64, len(zone.ImportedFrom))
 			for _, share := range zone.ImportedFrom {
-				imported[importSource{share.Continent, share.Pass}] = share.Weight
+				imported[importSource{share.Continent, share.Pass}] = share.Weight * scale
 			}
 			for _, source := range sources {
 				for _, pass := range []zones.Pass{zones.PassContinent, zones.PassGlobal} {
 					add(zoneImported, imported[importSource{source, pass}], v, name, continent, source, string(pass))
 				}
 			}
-			supply := result.Supply[name]
 			add(countryLent, supply.Lent, v, name, continent)
 			add(countryIdle, supply.Idle, v, name, continent)
+		}
+
+		for _, country := range result.AllCountries {
+			zone, hasAllocation := allocated[country.Name]
+			satisfied := !hasAllocation || zone.Satisfied
+			if sz, ok := sharedByName[country.Name]; ok {
+				total := sz.Demand(result.IPVersion)
+				if !(total > 0) {
+					slog.Error("shared zone has no demand, keeping the last gauges",
+						"zone", sz.Name, "ip_version", v, "demand", total)
+					return
+				}
+				zone.Native = 0
+				for _, member := range sz.Members {
+					d := member.Demand[result.IPVersion]
+					emit(member.Name, sz.Continent, zone, d, d/total, satisfied, zones.Supply{}, true)
+				}
+				continue
+			}
+			emit(country.Name, country.Continent, zone, zone.Demand, 1, satisfied,
+				result.Supply[country.Name], false)
 		}
 		unassigned := result.Supply[""]
 		add(countryLent, unassigned.Lent, v, zones.NoContinent, zones.NoContinent)

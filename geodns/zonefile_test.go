@@ -32,15 +32,25 @@ func testOptions() Options {
 	}
 }
 
+// sharedOptions is testOptions with km and sn in the shared zone
+// _small.africa.
+func sharedOptions() Options {
+	opt := testOptions()
+	opt.Shared = map[string]string{"km": "_small.africa", "sn": "_small.africa"}
+	return opt
+}
+
 func member(id int64, ip, account string, weight float64) zones.Member {
 	return zones.Member{ServerID: id, IP: ip, Account: account, Weight: weight}
 }
 
 // sampleResults has v4 and v6 results: uk and de with IPv4, uk with IPv6,
-// europe and the global label with both, and fr with no members.
+// europe and the global label with both, fr with no members, and the
+// shared zone _small.africa with two members in each version.
 func sampleResults() []zones.Result {
 	v4 := zones.Result{
 		IPVersion: zones.V4,
+		Servers:   8,
 		Countries: []zones.ZoneResult{
 			{Name: "de", Continent: "europe", Members: []zones.Member{
 				member(5, "198.51.100.5", "a3", 30),
@@ -53,6 +63,10 @@ func sampleResults() []zones.Result {
 				member(1, "192.0.2.10", "a1", 20),
 				member(2, "192.0.2.20", "a1", 25.5),
 				member(7, "192.0.2.9", "a3", 44.5),
+			}},
+			{Name: "_small.africa", Continent: "africa", Members: []zones.Member{
+				member(20, "203.0.113.20", "a6", 10),
+				member(21, "203.0.113.21", "a7", 10),
 			}},
 		},
 		Continents: map[string][]zones.Member{
@@ -67,11 +81,16 @@ func sampleResults() []zones.Result {
 	}
 	v6 := zones.Result{
 		IPVersion: zones.V6,
+		Servers:   3,
 		Countries: []zones.ZoneResult{
 			{Name: "uk", Continent: "europe", Members: []zones.Member{
 				member(2, "2001:db8::2", "a1", 10),
 				member(1, "2001:db8::1", "a1", 10),
 				member(3, "2001:db8:0:1::3", "a2", 20),
+			}},
+			{Name: "_small.africa", Continent: "africa", Members: []zones.Member{
+				member(20, "2001:db8::20", "a6", 10),
+				member(21, "2001:db8::21", "a7", 10),
 			}},
 		},
 		Continents: map[string][]zones.Member{
@@ -126,7 +145,7 @@ func weights(t *testing.T, raw json.RawMessage) []int64 {
 }
 
 func TestBuildGolden(t *testing.T) {
-	got, err := Build(sampleResults(), testOptions())
+	got, err := Build(sampleResults(), sharedOptions())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -166,6 +185,9 @@ func TestBuildGolden(t *testing.T) {
 	}
 	if got := string(z.Data["time.gb"]["alias"]); got != `"time.uk"` {
 		t.Errorf("time.gb alias = %s", got)
+	}
+	if got := string(z.Data["time.km"]["alias"]); got != `"time._small.africa"` {
+		t.Errorf("time.km alias = %s", got)
 	}
 }
 
@@ -224,7 +246,7 @@ func TestBuildRejectsWrongIPVersion(t *testing.T) {
 
 func TestBuildLoadsInGeoDNS(t *testing.T) {
 	dir := t.TempDir()
-	out, err := Build(sampleResults(), testOptions())
+	out, err := Build(sampleResults(), sharedOptions())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -261,6 +283,15 @@ func TestBuildLoadsInGeoDNS(t *testing.T) {
 	// GeoDNS targets Great Britain as gb; the zone calls it uk.
 	if l, ty := first("time", []string{"gb", "europe", "@"}, dns.TypeMF, dns.TypeA); l != "time.uk" || ty != dns.TypeA {
 		t.Errorf("A from gb: label %q type %d, want time.uk A", l, ty)
+	}
+	if l, ty := first("time", []string{"km", "africa", "@"}, dns.TypeMF, dns.TypeA); l != "time._small.africa" || ty != dns.TypeA {
+		t.Errorf("A from km: label %q type %d, want time._small.africa A", l, ty)
+	}
+	if l, ty := first("time", []string{"km", "africa", "@"}, dns.TypeMF, dns.TypeAAAA); l != "time._small.africa" || ty != dns.TypeAAAA {
+		t.Errorf("AAAA from km: label %q type %d, want time._small.africa AAAA", l, ty)
+	}
+	if l, ty := first("time.km", []string{"de", "europe", "@"}, dns.TypeMF, dns.TypeA); l != "time._small.africa" || ty != dns.TypeA {
+		t.Errorf("A for time.km from de: label %q type %d, want time._small.africa A", l, ty)
 	}
 	if l, ty := first("", []string{"@"}, dns.TypeNS); l != "" || ty != dns.TypeNS {
 		t.Errorf("apex NS: label %q type %d", l, ty)
@@ -593,5 +624,291 @@ func TestWriteFileRejectsUnreadableZone(t *testing.T) {
 	}
 	if _, err := WriteFile(dir, "example.org", []byte("not json")); err == nil {
 		t.Error("WriteFile accepted a file that isn't JSON")
+	}
+}
+
+// withoutZone returns r without the country zone name.
+func withoutZone(r zones.Result, name string) zones.Result {
+	var kept []zones.ZoneResult
+	for _, z := range r.Countries {
+		if z.Name != name {
+			kept = append(kept, z)
+		}
+	}
+	r.Countries = kept
+	return r
+}
+
+func staticTXT(labels ...string) map[string]map[string]json.RawMessage {
+	static := make(map[string]map[string]json.RawMessage)
+	for _, l := range labels {
+		static[l] = map[string]json.RawMessage{"txt": json.RawMessage(`"v=test"`)}
+	}
+	return static
+}
+
+func TestBuildSharedAliases(t *testing.T) {
+	out, err := Build(sampleResults(), sharedOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	z := parse(t, out)
+	for _, label := range []string{"time.km", "time.sn"} {
+		if got := string(z.Data[label]["alias"]); got != `"time._small.africa"` {
+			t.Errorf("%s alias = %s", label, got)
+		}
+		if len(z.Data[label]) != 1 {
+			t.Errorf("%s has %v, want only an alias", label, z.Data[label])
+		}
+	}
+	target := z.Data["time._small.africa"]
+	if got := addrs(t, target["a"]); len(got) != 2 {
+		t.Errorf("time._small.africa a = %v", got)
+	}
+	if got := addrs(t, target["aaaa"]); len(got) != 2 {
+		t.Errorf("time._small.africa aaaa = %v", got)
+	}
+}
+
+func TestBuildSharedTargetMissingFamily(t *testing.T) {
+	res := sampleResults()
+	res[1] = withoutZone(res[1], "_small.africa")
+	_, err := Build(res, sharedOptions())
+	if err == nil || !strings.Contains(err.Error(), "time._small.africa") {
+		t.Errorf("err = %v, want one naming time._small.africa", err)
+	}
+}
+
+func TestBuildSharedNoServersInFamily(t *testing.T) {
+	res := sampleResults()
+	res[1] = zones.Result{IPVersion: zones.V6}
+	out, err := Build(res, sharedOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	z := parse(t, out)
+	if _, ok := z.Data["time._small.africa"]["a"]; !ok {
+		t.Error("time._small.africa has no a records")
+	}
+	if _, ok := z.Data["time._small.africa"]["aaaa"]; ok {
+		t.Error("time._small.africa has aaaa records")
+	}
+	if got := string(z.Data["time.km"]["alias"]); got != `"time._small.africa"` {
+		t.Errorf("time.km alias = %s", got)
+	}
+}
+
+func TestBuildSharedAliasOnGeneratedLabel(t *testing.T) {
+	opt := testOptions()
+	opt.Shared = map[string]string{"uk": "_small.africa"}
+	_, err := Build(sampleResults(), opt)
+	if err == nil || !strings.Contains(err.Error(), "time.uk") {
+		t.Errorf("err = %v, want one naming time.uk", err)
+	}
+}
+
+func TestBuildSharedUnknownTarget(t *testing.T) {
+	opt := testOptions()
+	opt.Shared = map[string]string{"km": "_small.asia"}
+	_, err := Build(sampleResults(), opt)
+	if err == nil || !strings.Contains(err.Error(), "_small.asia") {
+		t.Errorf("err = %v, want one naming _small.asia", err)
+	}
+}
+
+func TestBuildGBFollowsSharedUK(t *testing.T) {
+	res := sampleResults()
+	for i := range res {
+		res[i] = withoutZone(res[i], "uk")
+		res[i].Countries = append(res[i].Countries, zones.ZoneResult{
+			Name: "_small.europe", Continent: "europe", Members: []zones.Member{
+				member(30, map[zones.IPVersion]string{zones.V4: "203.0.113.30", zones.V6: "2001:db8::30"}[res[i].IPVersion], "a8", 10),
+				member(31, map[zones.IPVersion]string{zones.V4: "203.0.113.31", zones.V6: "2001:db8::31"}[res[i].IPVersion], "a9", 10),
+			},
+		})
+	}
+	opt := testOptions()
+	opt.Shared = map[string]string{"uk": "_small.europe"}
+	out, err := Build(res, opt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	z := parse(t, out)
+	for _, label := range []string{"time.uk", "time.gb"} {
+		if got := string(z.Data[label]["alias"]); got != `"time._small.europe"` {
+			t.Errorf("%s alias = %s, want time._small.europe", label, got)
+		}
+	}
+}
+
+func TestBuildStaticOnAliasRefused(t *testing.T) {
+	opt := sharedOptions()
+	opt.Static = staticTXT("time.km")
+	_, err := Build(sampleResults(), opt)
+	if err == nil || !strings.Contains(err.Error(), "time.km") || !strings.Contains(err.Error(), "_small.africa") {
+		t.Errorf("err = %v, want one naming time.km and _small.africa", err)
+	}
+
+	opt = testOptions()
+	opt.Static = staticTXT("time.km")
+	if _, err := Build(sampleResults(), opt); err != nil {
+		t.Errorf("km not shared: %v", err)
+	}
+}
+
+func TestBuildStaticOnGBRefused(t *testing.T) {
+	opt := testOptions()
+	opt.Static = staticTXT("time.gb")
+	_, err := Build(sampleResults(), opt)
+	if err == nil || !strings.Contains(err.Error(), "time.gb") {
+		t.Errorf("err = %v, want one naming time.gb", err)
+	}
+}
+
+func TestBuildStaticOnGBWithoutUK(t *testing.T) {
+	res := sampleResults()
+	for i := range res {
+		res[i] = withoutZone(res[i], "uk")
+	}
+	opt := testOptions()
+	opt.Static = staticTXT("time.gb")
+	if _, err := Build(res, opt); err != nil {
+		t.Errorf("err = %v, want none", err)
+	}
+}
+
+func TestBuildStaticAliasNotGenerated(t *testing.T) {
+	opt := testOptions()
+	opt.Static = map[string]map[string]json.RawMessage{
+		"www": {"alias": json.RawMessage(`"time"`), "txt": json.RawMessage(`"v=test"`)},
+	}
+	if _, err := Build(sampleResults(), opt); err != nil {
+		t.Errorf("err = %v, want none", err)
+	}
+}
+
+func TestBuildStaticApexAliasLoop(t *testing.T) {
+	opt := testOptions()
+	opt.Static = map[string]map[string]json.RawMessage{"km": {"alias": json.RawMessage(`""`)}}
+	_, err := Build(sampleResults(), opt)
+	if err == nil || !strings.Contains(err.Error(), "km") {
+		t.Errorf("err = %v, want a loop error naming km", err)
+	}
+}
+
+func TestBuildStaticAliasForms(t *testing.T) {
+	for name, tc := range map[string]struct {
+		static  map[string]map[string]json.RawMessage
+		wantErr string // empty: no error
+	}{
+		"string": {
+			static: map[string]map[string]json.RawMessage{"www": {"alias": json.RawMessage(`"time"`)}},
+		},
+		"array": {
+			static: map[string]map[string]json.RawMessage{"www": {"alias": json.RawMessage(`["time"]`)}},
+		},
+		"empty array": {
+			static:  map[string]map[string]json.RawMessage{"www": {"alias": json.RawMessage(`[]`)}},
+			wantErr: "www",
+		},
+		"number": {
+			static:  map[string]map[string]json.RawMessage{"www": {"alias": json.RawMessage(`5`)}},
+			wantErr: "www",
+		},
+		"loop": {
+			static: map[string]map[string]json.RawMessage{
+				"a1": {"alias": json.RawMessage(`"b1"`)},
+				"b1": {"alias": json.RawMessage(`"a1"`)},
+			},
+			wantErr: "loop",
+		},
+		"unresolved": {
+			static:  map[string]map[string]json.RawMessage{"www": {"alias": json.RawMessage(`"nowhere"`)}},
+			wantErr: "nowhere",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			opt := testOptions()
+			opt.Static = tc.static
+			_, err := Build(sampleResults(), opt)
+			switch {
+			case tc.wantErr == "" && err != nil:
+				t.Errorf("err = %v, want none", err)
+			case tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)):
+				t.Errorf("err = %v, want one containing %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestCheckAliases(t *testing.T) {
+	a := map[string]any{"a": []any{}}
+	alias := func(target any) map[string]any { return map[string]any{"alias": target} }
+	for name, tc := range map[string]struct {
+		labels  labelSet
+		wantErr string // empty: no error
+	}{
+		"label is its own target's child": {
+			labels:  labelSet{"time.km": alias("time"), "time": a},
+			wantErr: "time.km",
+		},
+		"two-label cycle": {
+			labels:  labelSet{"a": alias("b"), "b": alias("a")},
+			wantErr: "loop",
+		},
+		"unresolved": {
+			labels:  labelSet{"time.km": alias("time._small.asia")},
+			wantErr: "time._small.asia",
+		},
+		"shared zone": {
+			labels: labelSet{"time.km": alias("time._small.africa"), "time._small.africa": a},
+		},
+		"alias to a parent that has no alias children": {
+			labels: labelSet{"www": alias("time"), "time": a, "time.de": a},
+		},
+		"apex target": {
+			labels:  labelSet{"km": alias(""), "": map[string]any{"ns": nil}},
+			wantErr: "km",
+		},
+		"apex target from any one-component label": {
+			labels:  labelSet{"www": alias(""), "": map[string]any{"ns": nil}, "time": a},
+			wantErr: "loop",
+		},
+		"child that is not a country or continent": {
+			labels:  labelSet{"foo": alias("bar"), "bar": a, "bar.baz": alias("foo")},
+			wantErr: "loop",
+		},
+		"continent child": {
+			labels:  labelSet{"foo": alias("bar"), "bar": a, "bar.africa": alias("foo")},
+			wantErr: "loop",
+		},
+		"raw string": {
+			labels: labelSet{"www": alias(json.RawMessage(`"time"`)), "time": a},
+		},
+		"raw array": {
+			labels: labelSet{"www": alias(json.RawMessage(`["time", "other"]`)), "time": a},
+		},
+		"raw empty array": {
+			labels:  labelSet{"www": alias(json.RawMessage(`[]`)), "time": a},
+			wantErr: "www",
+		},
+		"raw number": {
+			labels:  labelSet{"www": alias(json.RawMessage(`5`)), "time": a},
+			wantErr: "www",
+		},
+		"case is kept": {
+			labels:  labelSet{"www": alias("Time"), "time": a},
+			wantErr: "Time",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := checkAliases(tc.labels)
+			switch {
+			case tc.wantErr == "" && err != nil:
+				t.Errorf("err = %v, want none", err)
+			case tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)):
+				t.Errorf("err = %v, want one containing %q", err, tc.wantErr)
+			}
+		})
 	}
 }

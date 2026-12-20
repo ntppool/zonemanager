@@ -9,6 +9,7 @@ import (
 	"go.ntppool.org/zonemanager/dbinput"
 	"go.ntppool.org/zonemanager/geodns"
 	"go.ntppool.org/zonemanager/report"
+	"go.ntppool.org/zonemanager/smallzones"
 	"go.ntppool.org/zonemanager/zones"
 )
 
@@ -35,6 +36,10 @@ func (z *ZoneFlags) write(ctx context.Context, rep report.Report, in dbinput.Inp
 	cfg zones.Config, static map[string]map[string]json.RawMessage,
 ) (buildResult, error) {
 	serial := rep.Time.Unix()
+	aliases, skipped := sharedAliases(rep)
+	for _, name := range skipped {
+		slog.WarnContext(ctx, "shared zone has no servers in an IP version; its countries fall back to the continent", "zone", name)
+	}
 	data, err := geodns.Build(rep.Results, geodns.Options{
 		Origin:       z.Origin,
 		Serial:       serial,
@@ -43,6 +48,7 @@ func (z *ZoneFlags) write(ctx context.Context, rep report.Report, in dbinput.Inp
 		Static:       static,
 		ServerLimit:  cfg.ServerLimit,
 		AccountLimit: cfg.AccountLimit,
+		Shared:       aliases,
 	})
 	if err != nil {
 		return buildResult{}, fmt.Errorf("building zone file: %w", err)
@@ -56,6 +62,32 @@ func (z *ZoneFlags) write(ctx context.Context, rep report.Report, in dbinput.Inp
 	return buildResult{Report: rep, Serial: serial, Bytes: len(data)}, nil
 }
 
+// sharedAliases returns geodns.Options.Shared for rep: each member of a
+// shared zone that has members in every version whose result has servers.
+// skipped names the zones left out. Their countries get no alias and fall
+// back to the continent label, as a country zone without members does.
+func sharedAliases(rep report.Report) (aliases map[string]string, skipped []string) {
+	var kept []smallzones.Zone
+	for _, z := range rep.Shared {
+		filled := true
+		for _, r := range rep.Results {
+			if r.Servers == 0 {
+				continue
+			}
+			if zr, ok := r.Zone(z.Name); !ok || len(zr.Members) == 0 {
+				filled = false
+				break
+			}
+		}
+		if filled {
+			kept = append(kept, z)
+		} else {
+			skipped = append(skipped, z.Name)
+		}
+	}
+	return smallzones.Aliases(kept), skipped
+}
+
 // BuildCmd writes the GeoDNS zone file.
 type BuildCmd struct {
 	Shared    `embed:""`
@@ -63,6 +95,10 @@ type BuildCmd struct {
 }
 
 func (c *BuildCmd) Run(ctx context.Context) error {
+	cfg, err := c.validConfig()
+	if err != nil {
+		return err
+	}
 	static, err := c.prepare()
 	if err != nil {
 		return err
@@ -73,6 +109,6 @@ func (c *BuildCmd) Run(ctx context.Context) error {
 		return err
 	}
 
-	_, err = c.write(ctx, rep, in, c.Config(), static)
+	_, err = c.write(ctx, rep, in, cfg, static)
 	return err
 }

@@ -48,6 +48,10 @@ type Options struct {
 	// ServerLimit and AccountLimit are the shares of a country label that
 	// one server or account may supply, checked on the integer weights.
 	ServerLimit, AccountLimit float64
+	// Shared maps a country zone name to the shared zone it belongs to,
+	// for example "km" → "_small.africa". Build writes time.km as an alias
+	// to time._small.africa.
+	Shared map[string]string
 }
 
 // record is one address in a label.
@@ -145,14 +149,49 @@ func Build(results []zones.Result, opt Options) ([]byte, error) {
 		}
 	}
 
-	if _, ok := labels[aliasTarget]; ok {
+	generated := make(map[string]string) // generated alias label → its target
+
+	for _, country := range slices.Sorted(maps.Keys(opt.Shared)) {
+		label := globalLabel + "." + country
+		target := globalLabel + "." + opt.Shared[country]
+		if _, taken := labels[label]; taken {
+			return nil, fmt.Errorf("label %q is both generated and an alias of shared zone %q", label, target)
+		}
+		for _, v := range versions {
+			if byVersion[v].Servers == 0 {
+				continue
+			}
+			rtype, _ := recordType(v)
+			if _, ok := labels[target][rtype]; !ok {
+				return nil, fmt.Errorf("label %q is an alias of %q, which has no %s records", label, target, rtype)
+			}
+		}
+		labels[label] = map[string]any{"alias": target}
+		generated[label] = target
+	}
+
+	// time.gb follows time.uk, or time.uk's own alias target.
+	gbTarget := ""
+	if uk, ok := labels[aliasTarget]; ok {
+		if target, isAlias := uk["alias"].(string); isAlias {
+			gbTarget = target
+		} else {
+			gbTarget = aliasTarget
+		}
+	}
+	if gbTarget != "" {
 		if _, taken := labels[aliasLabel]; taken {
 			return nil, fmt.Errorf("label %q is both generated and the alias of %q", aliasLabel, aliasTarget)
 		}
-		labels[aliasLabel] = map[string]any{"alias": aliasTarget}
+		labels[aliasLabel] = map[string]any{"alias": gbTarget}
+		generated[aliasLabel] = gbTarget
 	}
 
-	if err := mergeStatic(labels, opt.Static); err != nil {
+	if err := mergeStatic(labels, opt.Static, generated); err != nil {
+		return nil, err
+	}
+
+	if err := checkAliases(labels); err != nil {
 		return nil, err
 	}
 
@@ -309,11 +348,16 @@ func reserved(label string) []string {
 // mergeStatic adds the static records to labels. Labels and record types
 // are lowercased first: GeoDNS lowercases labels as it reads them, and a
 // second spelling of a label would replace the first, generated records
-// and all.
-func mergeStatic(labels labelSet, static map[string]map[string]json.RawMessage) error {
+// and all. generated holds the labels that are generated aliases, with
+// their targets; GeoDNS answers those from the target, so no static
+// record is allowed on them.
+func mergeStatic(labels labelSet, static map[string]map[string]json.RawMessage, generated map[string]string) error {
 	for _, name := range slices.Sorted(maps.Keys(static)) {
 		label := strings.ToLower(name)
 		types := static[name]
+		if target, ok := generated[label]; ok {
+			return fmt.Errorf("static records for label %q conflict with its generated alias of %q: GeoDNS answers the label from the target", name, target)
+		}
 		for _, t := range slices.Sorted(maps.Keys(types)) {
 			lt := strings.ToLower(t)
 			if slices.Contains(reserved(label), lt) || labels.add(label, lt, types[t]) != nil {
@@ -372,4 +416,123 @@ func checkReadable(origin, path string) error {
 		return fmt.Errorf("GeoDNS can't read the zone file: %w", err)
 	}
 	return nil
+}
+
+// firstAliasTarget decodes the value of an alias record: a Go string for a
+// generated alias, or the JSON GeoDNS accepts for a static one, a string
+// or a nonempty array of strings. GeoDNS follows the first element only,
+// so that is what it returns, with the case as written.
+func firstAliasTarget(v any) (string, error) {
+	var raw json.RawMessage
+	switch val := v.(type) {
+	case string:
+		return val, nil
+	case json.RawMessage:
+		raw = val
+	default:
+		return "", fmt.Errorf("alias value of type %T", v)
+	}
+	var one string
+	if err := json.Unmarshal(raw, &one); err == nil {
+		return one, nil
+	}
+	var many []string
+	if err := json.Unmarshal(raw, &many); err != nil {
+		return "", fmt.Errorf("alias value %s is not a string or an array of strings", raw)
+	}
+	if len(many) == 0 {
+		return "", errors.New("alias value is an empty array")
+	}
+	return many[0], nil
+}
+
+// aliasCandidates returns the labels an alias to target can land on.
+// GeoDNS searches the target with each of the client's targets
+// (country, continent) appended, then the target itself. The check
+// takes the target and every label one name component longer that
+// starts with the target, a slight overapproximation. For the apex
+// GeoDNS searches the bare country and continent names, so the
+// candidates are the apex and every label of one component.
+func aliasCandidates(labels labelSet, target string) []string {
+	var out []string
+	for label := range labels {
+		switch {
+		case label == target:
+			out = append(out, label)
+		case target == "":
+			if !strings.Contains(label, ".") {
+				out = append(out, label)
+			}
+		case strings.HasPrefix(label, target+"."):
+			if !strings.Contains(label[len(target)+1:], ".") {
+				out = append(out, label)
+			}
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// checkAliases reports alias loops, aliases that reach no label, and
+// alias values GeoDNS can't follow.
+func checkAliases(labels labelSet) error {
+	display := func(l string) string {
+		if l == "" {
+			return `""`
+		}
+		return l
+	}
+
+	var errs []error
+	targets := make(map[string]string)
+	for _, label := range slices.Sorted(maps.Keys(labels)) {
+		v, ok := labels[label]["alias"]
+		if !ok {
+			continue
+		}
+		target, err := firstAliasTarget(v)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("label %s: %w", display(label), err))
+			continue
+		}
+		targets[label] = target
+	}
+
+	done := make(map[string]bool)
+	var path []string
+	var visit func(label string)
+	visit = func(label string) {
+		path = append(path, label)
+		defer func() {
+			path = path[:len(path)-1]
+			done[label] = true
+		}()
+
+		target := targets[label]
+		cands := aliasCandidates(labels, target)
+		if len(cands) == 0 {
+			errs = append(errs, fmt.Errorf("label %s is an alias of %s, which matches no label", display(label), display(target)))
+			return
+		}
+		for _, c := range cands {
+			if i := slices.Index(path, c); i >= 0 {
+				var loop []string
+				for _, l := range path[i:] {
+					loop = append(loop, display(l))
+				}
+				loop = append(loop, display(c))
+				errs = append(errs, fmt.Errorf("alias loop: %s", strings.Join(loop, " → ")))
+				continue
+			}
+			if _, isAlias := targets[c]; isAlias && !done[c] {
+				visit(c)
+			}
+		}
+	}
+	for _, label := range slices.Sorted(maps.Keys(targets)) {
+		if !done[label] {
+			visit(label)
+		}
+	}
+	return errors.Join(errs...)
 }

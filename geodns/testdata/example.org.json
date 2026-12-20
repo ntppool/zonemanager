@@ -40,6 +40,28 @@
         }
       ]
     },
+    "time._small.africa": {
+      "a": [
+        [
+          "203.0.113.20",
+          500000000
+        ],
+        [
+          "203.0.113.21",
+          500000000
+        ]
+      ],
+      "aaaa": [
+        [
+          "2001:db8::20",
+          500000000
+        ],
+        [
+          "2001:db8::21",
+          500000000
+        ]
+      ]
+    },
     "time.asia": {
       "a": [
         [
@@ -88,6 +110,12 @@
     },
     "time.gb": {
       "alias": "time.uk"
+    },
+    "time.km": {
+      "alias": "time._small.africa"
+    },
+    "time.sn": {
+      "alias": "time._small.africa"
     },
     "time.uk": {
       "a": [

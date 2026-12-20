@@ -3,11 +3,13 @@ package report
 import (
 	"bytes"
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"go.ntppool.org/zonemanager/demand"
+	"go.ntppool.org/zonemanager/smallzones"
 	"go.ntppool.org/zonemanager/zones"
 )
 
@@ -176,6 +178,8 @@ func TestTextShowsLentAndIdle(t *testing.T) {
 
 func TestJSONRoundTrips(t *testing.T) {
 	r := sampleReport()
+	r.SharedDemand = sharedReport().SharedDemand
+	r.Shared = sharedReport().Shared
 	var b bytes.Buffer
 	if err := JSON(&b, r); err != nil {
 		t.Fatal(err)
@@ -199,6 +203,97 @@ func TestJSONRoundTrips(t *testing.T) {
 	}
 	if got.Demand.Origin != "data-api" || !got.DemandEnd.Equal(r.DemandEnd) {
 		t.Errorf("demand = %+v, end %v", got.Demand, got.DemandEnd)
+	}
+	if got.SharedDemand != r.SharedDemand || !reflect.DeepEqual(got.Shared, r.Shared) {
+		t.Errorf("shared = %v %+v, want %v %+v", got.SharedDemand, got.Shared, r.SharedDemand, r.Shared)
+	}
+}
+
+func sharedReport() Report {
+	r := sampleReport()
+	r.SharedDemand = 0.0005
+	r.Shared = []smallzones.Zone{{
+		Name: "_small.africa", Continent: "africa",
+		Members: []smallzones.Member{
+			{Name: "cv", Demand: map[zones.IPVersion]float64{zones.V4: 0}},
+			{Name: "km", Demand: map[zones.IPVersion]float64{zones.V4: 0.0001}},
+			{Name: "sn", Demand: map[zones.IPVersion]float64{zones.V4: 0.0004}},
+		},
+	}}
+	members := make([]zones.Member, 20)
+	for i := range members {
+		members[i] = zones.Member{ServerID: int64(100 + i), Account: "a1", Weight: 1}
+	}
+	r.Results[0].Countries = append(r.Results[0].Countries, zones.ZoneResult{
+		Name: "_small.africa", Continent: "africa", Demand: 0.0005, Target: 25,
+		MinServers: 20, Native: 25, Members: members, Satisfied: true,
+	})
+	return r
+}
+
+func TestTextSharedZones(t *testing.T) {
+	out := text(t, sharedReport())
+	for _, want := range []string{
+		"Shared zones: demand below 0.05%, 3 countries in 1 zone\n",
+		"\nShared zones (IPv4)\n",
+		"  _small.africa: 3 countries, demand 0.05%, 20 members\n",
+		"    sn 0.04%, km 0.01%, cv 0.00%\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output lacks %q:\n%s", want, out)
+		}
+	}
+	rowFound := false
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(line, "_small.africa") {
+			rowFound = true
+		}
+	}
+	if !rowFound {
+		t.Errorf("main table has no _small.africa row:\n%s", out)
+	}
+	// The IPv6 result has no shared zone result, so it has no members there.
+	if !strings.Contains(out, "\nShared zones (IPv6)\n  _small.africa: 3 countries, demand 0.00%, 0 members\n") {
+		t.Errorf("IPv6 section wrong:\n%s", out)
+	}
+	// Short zones, shared zones, then demand without a zone.
+	short := strings.Index(out, "Short zones (IPv4)")
+	shared := strings.Index(out, "Shared zones (IPv4)")
+	unzoned := strings.Index(out, "Demand without a zone (IPv4)")
+	if !(short < shared && shared < unzoned) {
+		t.Errorf("section order: short %d, shared %d, unzoned %d", short, shared, unzoned)
+	}
+}
+
+func TestTextSharedZonesWrapsAndSortsMembers(t *testing.T) {
+	r := sharedReport()
+	var ms []smallzones.Member
+	for i := range 20 {
+		ms = append(ms, smallzones.Member{
+			Name:   string(rune('a'+i)) + "x",
+			Demand: map[zones.IPVersion]float64{zones.V4: 0.00001},
+		})
+	}
+	r.Shared[0].Members = ms
+	out := text(t, r)
+	// All 20 have equal demand, so name order; 8 per line.
+	want := "    ax 0.00%, bx 0.00%, cx 0.00%, dx 0.00%, ex 0.00%, fx 0.00%, gx 0.00%, hx 0.00%,\n" +
+		"    ix 0.00%, jx 0.00%, kx 0.00%, lx 0.00%, mx 0.00%, nx 0.00%, ox 0.00%, px 0.00%,\n" +
+		"    qx 0.00%, rx 0.00%, sx 0.00%, tx 0.00%\n"
+	if !strings.Contains(out, want) {
+		t.Errorf("output lacks wrapped members:\n%s", out)
+	}
+}
+
+func TestTextSharedZonesOff(t *testing.T) {
+	out := text(t, sampleReport())
+	for _, want := range []string{
+		"Shared zones: off\n",
+		"\nShared zones (IPv4)\n  none\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output lacks %q:\n%s", want, out)
+		}
 	}
 }
 

@@ -10,10 +10,12 @@ import (
 	"maps"
 	"math"
 	"slices"
+	"strings"
 	"text/tabwriter"
 	"time"
 
 	"go.ntppool.org/zonemanager/demand"
+	"go.ntppool.org/zonemanager/smallzones"
 	"go.ntppool.org/zonemanager/zones"
 )
 
@@ -31,6 +33,11 @@ type Report struct {
 	// and Unknown the share not attributed to any listed country.
 	Unmatched map[zones.IPVersion]map[string]float64
 	Unknown   map[zones.IPVersion]float64
+
+	// SharedDemand is the threshold for shared zones; 0 means they are
+	// off. Shared holds the zones and their member countries.
+	SharedDemand float64
+	Shared       []smallzones.Zone
 }
 
 // JSON writes the whole report, including every zone's members.
@@ -85,6 +92,24 @@ func writeHeader(b *bytes.Buffer, r Report) {
 		fmt.Fprintf(b, ", covering %s to %s", r.DemandStart.Format(time.DateOnly), r.DemandEnd.Format(time.DateOnly))
 	}
 	b.WriteString("\n")
+
+	if r.SharedDemand == 0 {
+		b.WriteString("Shared zones: off\n")
+		return
+	}
+	members := 0
+	for _, z := range r.Shared {
+		members += len(z.Members)
+	}
+	fmt.Fprintf(b, "Shared zones: demand below %s, %s in %s\n",
+		percent(r.SharedDemand), plural(members, "country", "countries"), plural(len(r.Shared), "zone", "zones"))
+}
+
+func plural(n int, one, many string) string {
+	if n == 1 {
+		return fmt.Sprintf("%d %s", n, one)
+	}
+	return fmt.Sprintf("%d %s", n, many)
 }
 
 func snapshotAge(r Report) string {
@@ -208,6 +233,8 @@ func writeVersion(b *bytes.Buffer, r Report, res zones.Result) {
 		b.WriteString("  none\n")
 	}
 
+	writeShared(b, r, res, name)
+
 	fmt.Fprintf(b, "\nDemand without a zone (%s)\n", name)
 	um := r.Unmatched[res.IPVersion]
 	codes := slices.Collect(maps.Keys(um))
@@ -224,6 +251,40 @@ func writeVersion(b *bytes.Buffer, r Report, res zones.Result) {
 		b.WriteString("  no codes\n")
 	}
 	fmt.Fprintf(b, "  unknown country %s\n", percent(r.Unknown[res.IPVersion]))
+}
+
+// sharedMembersPerLine is how many member countries one line lists.
+const sharedMembersPerLine = 8
+
+func writeShared(b *bytes.Buffer, r Report, res zones.Result, name string) {
+	fmt.Fprintf(b, "\nShared zones (%s)\n", name)
+	if len(r.Shared) == 0 {
+		b.WriteString("  none\n")
+		return
+	}
+	for _, z := range r.Shared {
+		zr, _ := res.Zone(z.Name)
+		fmt.Fprintf(b, "  %s: %s, demand %s, %d members\n",
+			z.Name, plural(len(z.Members), "country", "countries"), percent(z.Demand(res.IPVersion)), len(zr.Members))
+
+		members := slices.Clone(z.Members)
+		slices.SortFunc(members, func(a, c smallzones.Member) int {
+			return cmp.Or(cmp.Compare(c.Demand[res.IPVersion], a.Demand[res.IPVersion]), cmp.Compare(a.Name, c.Name))
+		})
+		parts := make([]string, len(members))
+		for i, m := range members {
+			parts[i] = m.Name + " " + percent(m.Demand[res.IPVersion])
+		}
+		rest := len(parts)
+		for line := range slices.Chunk(parts, sharedMembersPerLine) {
+			rest -= len(line)
+			b.WriteString("    " + strings.Join(line, ", "))
+			if rest > 0 {
+				b.WriteString(",")
+			}
+			b.WriteString("\n")
+		}
+	}
 }
 
 func shareOfTarget(z zones.ZoneResult) string {

@@ -1,8 +1,10 @@
 package cmd
 
 import (
+	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -122,4 +124,53 @@ func TestLoadStatic(t *testing.T) {
 	if _, err := loadStatic(filepath.Join(dir, "missing.json")); err == nil {
 		t.Error("missing file: no error")
 	}
+}
+
+func TestSharedZoneDemandDefault(t *testing.T) {
+	cli := parse(t, "analyze", "--demand-snapshot", "snap.json")
+	if got := cli.Analyze.SharedZoneDemand; got != 0.0005 {
+		t.Errorf("--shared-zone-demand default %g, want 0.0005", got)
+	}
+}
+
+func TestSharedZoneDemandFlag(t *testing.T) {
+	cli := parse(t, "analyze", "--demand-snapshot", "snap.json", "--shared-zone-demand", "0")
+	if got := cli.Analyze.SharedZoneDemand; got != 0 {
+		t.Errorf("--shared-zone-demand %g, want 0", got)
+	}
+	if _, err := cli.Analyze.validConfig(); err != nil {
+		t.Errorf("validConfig with 0: %v", err)
+	}
+}
+
+func TestSharedZoneDemandRejected(t *testing.T) {
+	for _, val := range []string{"-0.1", "1", "1.5", "NaN"} {
+		cli, err := parseCLI(t, "analyze", "--demand-snapshot", "snap.json", "--shared-zone-demand="+val)
+		if err != nil {
+			t.Errorf("%s: parse: %s", val, err)
+			continue
+		}
+		_, err = cli.Analyze.validConfig()
+		if err == nil || !strings.Contains(err.Error(), "shared-zone-demand") {
+			t.Errorf("%s: validConfig error = %v, want one mentioning shared-zone-demand", val, err)
+		}
+	}
+}
+
+func TestBuildRejectsSharedZoneDemandBeforeStatic(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "missing.json")
+	check := func(name string, err error) {
+		t.Helper()
+		if err == nil || !strings.Contains(err.Error(), "shared-zone-demand") {
+			t.Errorf("%s: err = %v, want one mentioning shared-zone-demand", name, err)
+		}
+	}
+
+	cli := parse(t, "build", "--demand-snapshot", "s.json", "--origin", "example.org",
+		"--out-dir", "out", "--ns", "ns1.example.org.", "--static", missing, "--shared-zone-demand", "2")
+	check("build", cli.Build.Run(context.Background()))
+
+	cli = parse(t, "server", "--demand-snapshot", "s.json", "--origin", "example.org",
+		"--out-dir", "out", "--ns", "ns1.example.org.", "--static", missing, "--shared-zone-demand", "2")
+	check("server", cli.Server.Run(context.Background()))
 }

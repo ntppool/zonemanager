@@ -6,6 +6,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 
 	"go.ntppool.org/zonemanager/demand"
+	"go.ntppool.org/zonemanager/smallzones"
 )
 
 // metrics are the server's Prometheus metrics.
@@ -79,7 +80,7 @@ func newMetrics(reg prometheus.Registerer) *metrics {
 
 // record sets the gauges from a successful build at now.
 func (m *metrics) record(res buildResult, now time.Time) {
-	m.alloc.set(res.Report.Results)
+	m.alloc.set(res.Report.Results, res.Report.Shared)
 	m.lastSuccess.Set(float64(now.Unix()))
 	m.serial.Set(float64(res.Serial))
 	m.bytes.Set(float64(res.Bytes))
@@ -91,16 +92,28 @@ func (m *metrics) record(res buildResult, now time.Time) {
 	m.demandFromSnapshot.Set(fromSnapshot)
 	m.demandFetched.Set(float64(res.Report.Demand.FetchedAt.Unix()))
 
+	shared := smallzones.ByName(res.Report.Shared)
 	for _, r := range res.Report.Results {
 		v := string(r.IPVersion)
-		unsatisfied := 0
+		// A shared zone counts once per member country with demand.
+		total, unsatisfied := 0, 0
 		for _, c := range r.Countries {
+			n := 1
+			if sz, ok := shared[c.Name]; ok {
+				n = 0
+				for _, member := range sz.Members {
+					if member.Demand[r.IPVersion] > 0 {
+						n++
+					}
+				}
+			}
+			total += n
 			if !c.Satisfied {
-				unsatisfied++
+				unsatisfied += n
 			}
 		}
 		m.servers.WithLabelValues(v).Set(float64(r.Servers))
-		m.zones.WithLabelValues(v).Set(float64(len(r.Countries)))
+		m.zones.WithLabelValues(v).Set(float64(total))
 		m.unsatisfied.WithLabelValues(v).Set(float64(unsatisfied))
 	}
 }

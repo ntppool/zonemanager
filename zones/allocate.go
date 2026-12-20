@@ -48,6 +48,15 @@ type Result struct {
 	Supply map[string]Supply
 }
 
+// Zone returns the country zone called name.
+func (r Result) Zone(name string) (ZoneResult, bool) {
+	i := slices.IndexFunc(r.Countries, func(z ZoneResult) bool { return z.Name == name })
+	if i < 0 {
+		return ZoneResult{}, false
+	}
+	return r.Countries[i], true
+}
+
 // sliceSkip is the fraction of a slice (or of the remaining need, if
 // smaller) below which a contribution is skipped.
 const sliceSkip = 0.1
