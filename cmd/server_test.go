@@ -12,7 +12,7 @@ import (
 
 var serverArgs = []string{
 	"server", "--demand-snapshot", "s.json", "--origin", "pool.ntp.dev",
-	"--out-dir", "d", "--ns", "ns1.example.com.",
+	"--ns", "ns1.example.com.",
 }
 
 func TestServerDefaults(t *testing.T) {
@@ -25,6 +25,9 @@ func TestServerDefaults(t *testing.T) {
 	}
 	if s.MetricsPort != 9000 {
 		t.Errorf("metrics port %d, want 9000", s.MetricsPort)
+	}
+	if s.HTTPPort != 8000 {
+		t.Errorf("HTTP port %d, want 8000", s.HTTPPort)
 	}
 	if s.HealthPort != 8080 {
 		t.Errorf("health port %d, want 8080", s.HealthPort)
@@ -122,5 +125,18 @@ func TestServerRejectsSubSecondInterval(t *testing.T) {
 	}
 	if _, err := parseCLI(t, append(serverArgs, "--interval", "1s")...); err != nil {
 		t.Errorf("--interval 1s: %v", err)
+	}
+}
+
+func TestServerWithoutOutDir(t *testing.T) {
+	if got := parse(t, serverArgs...).Server.OutDir; got != "" {
+		t.Errorf("out-dir = %q, want empty", got)
+	}
+}
+
+func TestBuildRequiresOutDir(t *testing.T) {
+	args := append([]string{"build"}, serverArgs[1:]...)
+	if _, err := parseCLI(t, args...); err == nil || !strings.Contains(err.Error(), "--out-dir") {
+		t.Errorf("err = %v, want one mentioning --out-dir", err)
 	}
 }

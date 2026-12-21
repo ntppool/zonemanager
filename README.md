@@ -145,21 +145,40 @@ limits are hard. There is no ASN limit in this version.
 
 **Server.** `server` takes the same flags as `build` and keeps running.
 It rejects `--time`, since it always builds for the current time. It
-builds the zone file at start, then every `--interval` (default 3m) and
+builds the zone at start, then every `--interval` (default 3m) and
 at each slot boundary, so the overflow rotation changes on time. It
 fetches the demand data again every `--demand-interval` (default 1h),
 and on the next build after a fetch fails. Static records are read once
-at start.
+at start. The server writes `<origin>.json` to disk when you supply
+`--out-dir`.
 
 ```sh
 zonemanager server --demand-snapshot demand.json \
     --origin pool.ntp.dev --ns ns1.example.org. --ns ns2.example.org. \
     --out-dir /var/lib/geodns/dns \
-    --interval 3m --demand-interval 1h --metrics-port 9000 --health-port 8080
+    --interval 3m --demand-interval 1h --metrics-port 9000 --health-port 8080 \
+    --http-port 8000
 ```
 
-A failed build is logged and counted, and the last good zone file stays
-in place. Metrics are on `:9000/metrics`: `zonemanager_builds_total`
+The download listener runs on `--http-port` (default 8000). It serves the
+last good build at `/downloads/v1/geodns/<origin>.json`, using the exact
+`--origin` value. A failed build is logged and counted, and the previous
+successful build stays available.
+
+| Request | Response |
+| --- | --- |
+| GET or HEAD after a successful build | 200 with the zone JSON for GET |
+| GET or HEAD with a matching `If-None-Match` | 304 |
+| Request with a query string | 400 |
+| Other path under `/downloads/` | 404 |
+| Other method on the zone path | 405 with `Allow: GET, HEAD` |
+| GET or HEAD before the first successful build | 503 |
+
+The listener accepts requests without checking the Bearer token. Limit
+ingress to Fastly until the shared token verifier is available.
+
+Metrics on `:9000/metrics` include `zonemanager_requests_total` and related
+Echo request metrics, along with `zonemanager_builds_total`
 (by `result`), `zonemanager_build_duration_seconds`,
 `zonemanager_last_success_timestamp_seconds`, `zonemanager_zone_serial`,
 `zonemanager_zone_file_bytes`, `zonemanager_demand_from_snapshot`,
@@ -167,7 +186,7 @@ in place. Metrics are on `:9000/metrics`: `zonemanager_builds_total`
 `zonemanager_servers`, `zonemanager_zones` and
 `zonemanager_zones_unsatisfied` (by `ip_version`). Health checks are on
 `:8080`: `/healthz` is always 200, and `/readyz` and `/startupz` are 200
-once a zone file has been written. Alert on a stale
+once a good build exists. Alert on a stale
 `zonemanager_last_success_timestamp_seconds`.
 
 ## Development

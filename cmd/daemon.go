@@ -11,23 +11,28 @@ import (
 	"go.ntppool.org/zonemanager/zones"
 )
 
-// buildResult describes one written zone file.
+// buildResult describes one successful zone build.
 type buildResult struct {
 	Report report.Report
 	Serial int64
-	Bytes  int
+	Data   []byte
 }
 
-// buildFunc builds and writes the zone file for time t.
+// buildFunc builds the zone for time t.
 type buildFunc func(ctx context.Context, t time.Time) (buildResult, error)
 
-// daemon runs builds on a schedule and tracks whether a zone file has
-// been written.
+// zoneData is the immutable snapshot of a successful build.
+type zoneData struct {
+	Data   []byte
+	Serial int64
+}
+
+// daemon runs builds on a schedule and retains the last good zone.
 type daemon struct {
 	build   buildFunc
 	metrics *metrics
 
-	written atomic.Bool // a zone file has been written
+	zone atomic.Pointer[zoneData]
 }
 
 func newDaemon(build buildFunc, m *metrics) *daemon {
@@ -35,7 +40,7 @@ func newDaemon(build buildFunc, m *metrics) *daemon {
 }
 
 // cycle runs one build for now and records the outcome. A failed build
-// leaves the last good zone file and the readiness state as they were.
+// leaves the last good zone and the readiness state as they were.
 // A build that ends because ctx is done (shutdown) returns its error but
 // isn't counted or timed as a build.
 func (d *daemon) cycle(ctx context.Context, now time.Time) error {
@@ -53,15 +58,20 @@ func (d *daemon) cycle(ctx context.Context, now time.Time) error {
 	}
 	d.metrics.builds.WithLabelValues("ok").Inc()
 	d.metrics.record(res, now)
-	d.written.Store(true)
+	d.zone.Store(&zoneData{Data: res.Data, Serial: res.Serial})
 	return nil
 }
 
-// ready is the readiness and startup handler: 200 once a zone file has
-// been written, 503 before that. It sets only the status; the health
+// current returns the last good zone, or nil before the first successful build.
+func (d *daemon) current() *zoneData {
+	return d.zone.Load()
+}
+
+// ready returns 200 once a good build exists and 503 before that.
+// It sets only the status; the health
 // server writes its standard JSON body.
 func (d *daemon) ready(w http.ResponseWriter, _ *http.Request) {
-	if !d.written.Load() {
+	if d.current() == nil {
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}
 }

@@ -83,7 +83,7 @@ func (m *metrics) record(res buildResult, now time.Time) {
 	m.alloc.set(res.Report.Results, res.Report.Shared)
 	m.lastSuccess.Set(float64(now.Unix()))
 	m.serial.Set(float64(res.Serial))
-	m.bytes.Set(float64(res.Bytes))
+	m.bytes.Set(float64(len(res.Data)))
 
 	fromSnapshot := 0.0
 	if res.Report.Demand.Origin == demand.OriginSnapshot {

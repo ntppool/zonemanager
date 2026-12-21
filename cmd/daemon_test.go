@@ -62,7 +62,7 @@ func TestCycleSuccess(t *testing.T) {
 			}},
 		},
 		Serial: 1796774400,
-		Bytes:  1234,
+		Data:   make([]byte, 1234),
 	}
 	d := newDaemon(func(context.Context, time.Time) (buildResult, error) { return res, nil }, m)
 
@@ -98,22 +98,33 @@ func TestCycleSuccess(t *testing.T) {
 	}
 }
 
-func TestCycleErrorKeepsLastSuccess(t *testing.T) {
+func TestCycleKeepsLastGoodZone(t *testing.T) {
 	m := newMetrics(prometheus.NewRegistry())
 	fail := errors.New("database down")
 	var err error
 	d := newDaemon(func(context.Context, time.Time) (buildResult, error) {
-		return buildResult{Serial: 1}, err
+		return buildResult{Serial: 100, Data: []byte(`{"a":1}`)}, err
 	}, m)
 
+	if d.current() != nil {
+		t.Fatal("zone exists before the first build")
+	}
 	t1 := time.Unix(1796774400, 0)
 	if err := d.cycle(context.Background(), t1); err != nil {
 		t.Fatal(err)
 	}
 
+	good := d.current()
+	if good == nil || good.Serial != 100 || string(good.Data) != `{"a":1}` {
+		t.Fatalf("current zone = %+v", good)
+	}
+
 	err = fail
 	if got := d.cycle(context.Background(), t1.Add(3*time.Minute)); !errors.Is(got, fail) {
 		t.Errorf("cycle error = %v, want %v", got, fail)
+	}
+	if d.current() != good {
+		t.Error("failed build replaced the current zone")
 	}
 	if got := testutil.ToFloat64(m.builds.WithLabelValues("error")); got != 1 {
 		t.Errorf("builds error = %v, want 1", got)
@@ -198,16 +209,19 @@ func TestRunNoBuildAfterCancel(t *testing.T) {
 }
 
 // A build stopped by shutdown isn't a failed build.
-func TestCycleCancelledIsNotError(t *testing.T) {
+func TestCycleShutdownDoesNotStore(t *testing.T) {
 	m := newMetrics(prometheus.NewRegistry())
 	ctx, cancel := context.WithCancel(context.Background())
 	d := newDaemon(func(ctx context.Context, _ time.Time) (buildResult, error) {
 		cancel()
-		return buildResult{}, ctx.Err()
+		return buildResult{Serial: 1, Data: []byte("x")}, ctx.Err()
 	}, m)
 
 	if err := d.cycle(ctx, time.Unix(1796774400, 0)); !errors.Is(err, context.Canceled) {
 		t.Errorf("cycle error = %v, want %v", err, context.Canceled)
+	}
+	if d.current() != nil {
+		t.Error("cancelled build stored a zone")
 	}
 	if got := testutil.ToFloat64(m.builds.WithLabelValues("error")); got != 0 {
 		t.Errorf("builds error = %v, want 0", got)

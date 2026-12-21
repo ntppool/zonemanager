@@ -1,7 +1,9 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"maps"
 	"os"
 	"path/filepath"
@@ -71,8 +73,8 @@ func TestSharedAliasesSkipsEmptyZone(t *testing.T) {
 	}
 }
 
-func TestSharedAliasesNoServersAnywhere(t *testing.T) {
-	rep := report.Report{
+func emptySharedReport() report.Report {
+	return report.Report{
 		Time:   time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC),
 		Shared: []smallzones.Zone{sharedZone("africa", "km", "sn")},
 		Results: []zones.Result{
@@ -80,6 +82,10 @@ func TestSharedAliasesNoServersAnywhere(t *testing.T) {
 			{IPVersion: zones.V6, Countries: []zones.ZoneResult{{Name: "_small.africa"}}},
 		},
 	}
+}
+
+func TestSharedAliasesNoServersAnywhere(t *testing.T) {
+	rep := emptySharedReport()
 	aliases, skipped := sharedAliases(rep)
 	if len(aliases) != 0 {
 		t.Errorf("aliases = %v, want none", aliases)
@@ -99,7 +105,29 @@ func TestSharedAliasesNoServersAnywhere(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Bytes == 0 || strings.Contains(string(data), "time.km") {
+	if len(data) == 0 || !bytes.Equal(res.Data, data) || strings.Contains(string(data), "time.km") {
 		t.Errorf("zone file has time.km or is empty:\n%s", data)
+	}
+}
+
+func TestWriteWithoutOutDir(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	rep := emptySharedReport()
+	z := ZoneFlags{Origin: "example.org", NS: []string{"ns1.example.org."}}
+	res, err := z.write(context.Background(), rep, dbinput.Inputs{TTL: 120},
+		zones.Config{ServerLimit: 0.15, AccountLimit: 0.2}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !json.Valid(res.Data) || res.Serial != rep.Time.Unix() {
+		t.Errorf("invalid build result: serial %d, data %q", res.Serial, res.Data)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("unexpected output files: %v", entries)
 	}
 }

@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 
@@ -16,7 +17,7 @@ import (
 // ZoneFlags holds the zone file flags that build and server have in common.
 type ZoneFlags struct {
 	Origin string   `name:"origin" required:"" help:"Zone origin, for example pool.ntp.dev"`
-	OutDir string   `name:"out-dir" required:"" type:"path" help:"Directory for <origin>.json"`
+	OutDir string   `name:"out-dir" type:"path" help:"Directory for <origin>.json (optional for server)"`
 	NS     []string `name:"ns" required:"" help:"Name server for the zone, with trailing dot (repeatable)"`
 	Static string   `name:"static" type:"path" help:"JSON file with extra records: label, record type, records"`
 }
@@ -30,8 +31,8 @@ func (z *ZoneFlags) prepare() (map[string]map[string]json.RawMessage, error) {
 	return loadStatic(z.Static)
 }
 
-// write builds the zone file for rep and writes it to the output
-// directory. The serial is the report time.
+// write builds the zone for rep and writes it when an output directory
+// is configured. The serial is the report time.
 func (z *ZoneFlags) write(ctx context.Context, rep report.Report, in dbinput.Inputs,
 	cfg zones.Config, static map[string]map[string]json.RawMessage,
 ) (buildResult, error) {
@@ -54,12 +55,16 @@ func (z *ZoneFlags) write(ctx context.Context, rep report.Report, in dbinput.Inp
 		return buildResult{}, fmt.Errorf("building zone file: %w", err)
 	}
 
-	path, err := geodns.WriteFile(z.OutDir, z.Origin, data)
-	if err != nil {
-		return buildResult{}, err
+	if z.OutDir != "" {
+		path, err := geodns.WriteFile(z.OutDir, z.Origin, data)
+		if err != nil {
+			return buildResult{}, err
+		}
+		slog.InfoContext(ctx, "wrote zone file", "path", path, "serial", serial, "bytes", len(data))
+	} else {
+		slog.InfoContext(ctx, "built zone", "serial", serial, "bytes", len(data))
 	}
-	slog.InfoContext(ctx, "wrote zone file", "path", path, "serial", serial, "bytes", len(data))
-	return buildResult{Report: rep, Serial: serial, Bytes: len(data)}, nil
+	return buildResult{Report: rep, Serial: serial, Data: data}, nil
 }
 
 // sharedAliases returns geodns.Options.Shared for rep: each member of a
@@ -94,6 +99,14 @@ func sharedAliases(rep report.Report) (aliases map[string]string, skipped []stri
 type BuildCmd struct {
 	Shared    `embed:""`
 	ZoneFlags `embed:""`
+}
+
+// Validate is called by Kong after parsing.
+func (c *BuildCmd) Validate() error {
+	if c.OutDir == "" {
+		return errors.New("--out-dir is required for build")
+	}
+	return nil
 }
 
 func (c *BuildCmd) Run(ctx context.Context) error {

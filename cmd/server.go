@@ -7,7 +7,9 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/labstack/echo/v5"
 	"go.ntppool.org/common/database/pgdb"
+	"go.ntppool.org/common/ekko"
 	"go.ntppool.org/common/health"
 	"go.ntppool.org/common/metricsserver"
 	"golang.org/x/sync/errgroup"
@@ -16,8 +18,8 @@ import (
 	"go.ntppool.org/zonemanager/ntpdb"
 )
 
-// ServerCmd rebuilds the zone file on a schedule and serves metrics and
-// health checks.
+// ServerCmd builds the zone on a schedule and serves downloads, metrics,
+// and health checks.
 type ServerCmd struct {
 	Shared    `embed:""`
 	ZoneFlags `embed:""`
@@ -25,6 +27,7 @@ type ServerCmd struct {
 	Interval       time.Duration `name:"interval" default:"3m" help:"Time between zone builds (a build also runs at each slot boundary)"`
 	DemandInterval time.Duration `name:"demand-interval" default:"1h" help:"Time between demand data fetches"`
 	MetricsPort    int           `name:"metrics-port" default:"9000" help:"Port for Prometheus metrics"`
+	HTTPPort       int           `name:"http-port" default:"8000" help:"Port for the zone download endpoint"`
 	HealthPort     int           `name:"health-port" default:"8080" help:"Port for health checks"`
 }
 
@@ -84,6 +87,17 @@ func (c *ServerCmd) Run(ctx context.Context) error {
 
 	m := metricsserver.New()
 	d := newDaemon(build, newMetrics(m.Registry()))
+	ek, err := ekko.New("zonemanager",
+		ekko.WithPort(c.HTTPPort),
+		ekko.WithPrometheus(m.Registry()),
+		ekko.WithEchoSetup(func(e *echo.Echo) error {
+			registerDownload(e, c.Origin, d.current)
+			return nil
+		}),
+	)
+	if err != nil {
+		return err
+	}
 	hs := health.NewServer(nil,
 		health.WithReadinessHandler(d.ready),
 		health.WithStartupHandler(d.ready),
@@ -93,6 +107,7 @@ func (c *ServerCmd) Run(ctx context.Context) error {
 	g, ctx := errgroup.WithContext(ctx)
 	g.Go(func() error { return m.ListenAndServe(ctx, c.MetricsPort) })
 	g.Go(func() error { return hs.Listen(ctx, c.HealthPort) })
+	g.Go(func() error { return ek.Start(ctx) })
 	g.Go(func() error { return d.run(ctx, c.Interval, cfg.SlotLength) })
 	return g.Wait()
 }
