@@ -163,7 +163,9 @@ zonemanager server --demand-snapshot demand.json \
 The download listener runs on `--http-port` (default 8000). It serves the
 last good build at `/downloads/v1/geodns/<origin>.json`, using the exact
 `--origin` value. A failed build is logged and counted, and the previous
-successful build stays available.
+successful build stays available. When `--out-dir` is set, the file write
+must succeed before a new build is served over HTTP. If the first file
+write fails, downloads and readiness return 503 until a build succeeds.
 
 | Request | Response |
 | --- | --- |
