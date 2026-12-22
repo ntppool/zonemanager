@@ -21,6 +21,24 @@ const (
 	testSurrogate      = "max-age=60, stale-while-revalidate=10, stale-if-error=43200"
 )
 
+// Use a real HTTP server so net/http applies HEAD response semantics.
+func downloadRequest(t *testing.T, server *httptest.Server, method, target string, headers map[string]string) *http.Response {
+	t.Helper()
+	req, err := http.NewRequest(method, server.URL+target, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, value := range headers {
+		req.Header.Set(name, value)
+	}
+	resp, err := server.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { resp.Body.Close() })
+	return resp
+}
+
 func TestDownload(t *testing.T) {
 	for _, tc := range []struct {
 		name, method, target string
@@ -63,20 +81,17 @@ func TestDownload(t *testing.T) {
 			if target == "" {
 				target = testDownloadPath
 			}
-			r := httptest.NewRequest(tc.method, target, nil)
-			for name, value := range tc.headers {
-				r.Header.Set(name, value)
-			}
-			rec := httptest.NewRecorder()
-			e.ServeHTTP(rec, r)
-			checkDownloadCache(t, rec, tc.status)
+			server := httptest.NewServer(e)
+			defer server.Close()
+			resp := downloadRequest(t, server, tc.method, target, tc.headers)
+			checkDownloadCache(t, resp, tc.status)
 
 			wantHeaders := map[string]string{"Content-Range": ""}
 			wantBody := ""
 			if tc.status == http.StatusOK {
 				wantHeaders["Content-Type"] = "application/json"
 				wantHeaders["Content-Length"] = "21"
-				if r.Method == http.MethodGet {
+				if tc.method != http.MethodHead {
 					wantBody = testDownloadBody
 				}
 			}
@@ -87,30 +102,34 @@ func TestDownload(t *testing.T) {
 				wantHeaders["Content-Type"] = ""
 			}
 			for name, want := range wantHeaders {
-				if got := rec.Header().Get(name); got != want {
+				if got := resp.Header.Get(name); got != want {
 					t.Errorf("%s = %q, want %q", name, got, want)
 				}
 			}
-			if got := rec.Body.String(); got != wantBody {
+			body, err := io.ReadAll(resp.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := string(body); got != wantBody {
 				t.Errorf("body = %q, want %q", got, wantBody)
 			}
 		})
 	}
 }
 
-func checkDownloadCache(t *testing.T, rec *httptest.ResponseRecorder, status int) {
+func checkDownloadCache(t *testing.T, resp *http.Response, status int) {
 	t.Helper()
-	if rec.Code != status {
-		t.Fatalf("status = %d, want %d", rec.Code, status)
+	if resp.StatusCode != status {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, status)
 	}
 	want := map[string]string{
 		"Cache-Control": "no-store", "Set-Cookie": "", "ETag": "", "Surrogate-Control": "",
 	}
 	if status == http.StatusOK || status == http.StatusNotModified {
-		want["ETag"], want["Surrogate-Control"] = testDownloadETag, testSurrogate
+		want["ETag"], want["Surrogate-Control"] = "W/"+testDownloadETag, testSurrogate
 	}
 	for name, value := range want {
-		if got := rec.Header().Get(name); got != value {
+		if got := resp.Header.Get(name); got != value {
 			t.Errorf("%s = %q, want %q", name, got, value)
 		}
 	}
@@ -125,7 +144,7 @@ func TestDownloadRepeatedIfNoneMatch(t *testing.T) {
 	r.Header.Add("If-None-Match", testDownloadETag)
 	rec := httptest.NewRecorder()
 	e.ServeHTTP(rec, r)
-	checkDownloadCache(t, rec, http.StatusNotModified)
+	checkDownloadCache(t, rec.Result(), http.StatusNotModified)
 }
 
 func TestEtagMatch(t *testing.T) {
@@ -169,39 +188,48 @@ func TestDownloadThroughEkko(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for _, status := range []int{http.StatusOK, http.StatusNotModified} {
-		r := httptest.NewRequest(http.MethodGet, testDownloadPath, nil)
-		r.Header.Set("Accept-Encoding", "gzip")
-		if status == http.StatusNotModified {
-			r.Header.Set("If-None-Match", testDownloadETag)
-		}
-		rec := httptest.NewRecorder()
-		e.ServeHTTP(rec, r)
-		checkDownloadCache(t, rec, status)
-		vary := strings.Join(rec.Header().Values("Vary"), ",")
-		if !strings.EqualFold(strings.TrimSpace(vary), "Accept-Encoding") {
-			t.Errorf("Vary = %q, want Accept-Encoding", vary)
-		}
-		if status == http.StatusNotModified {
-			if rec.Body.Len() != 0 {
-				t.Errorf("304 has a body: %q", rec.Body.String())
-			}
-			continue
-		}
-		if got := rec.Header().Get("Content-Encoding"); got != "gzip" {
-			t.Fatalf("Content-Encoding = %q, want gzip", got)
-		}
-		reader, err := gzip.NewReader(rec.Body)
-		if err != nil {
-			t.Fatal(err)
-		}
-		body, err := io.ReadAll(reader)
-		reader.Close()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if string(body) != data {
-			t.Error("gunzipped response differs from the zone data")
+	server := httptest.NewServer(e)
+	defer server.Close()
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		for _, status := range []int{http.StatusOK, http.StatusNotModified} {
+			t.Run(method+" "+http.StatusText(status), func(t *testing.T) {
+				headers := map[string]string{"Accept-Encoding": "gzip"}
+				if status == http.StatusNotModified {
+					headers["If-None-Match"] = "W/" + testDownloadETag
+				}
+				resp := downloadRequest(t, server, method, testDownloadPath, headers)
+				checkDownloadCache(t, resp, status)
+				vary := strings.Join(resp.Header.Values("Vary"), ",")
+				if !strings.EqualFold(strings.TrimSpace(vary), "Accept-Encoding") {
+					t.Errorf("Vary = %q, want Accept-Encoding", vary)
+				}
+				if status == http.StatusOK {
+					if got := resp.Header.Get("Content-Encoding"); got != "gzip" {
+						t.Errorf("Content-Encoding = %q, want gzip", got)
+					}
+					if got := resp.Header.Get("Content-Type"); got != "application/json" {
+						t.Errorf("Content-Type = %q, want application/json", got)
+					}
+				}
+				if status == http.StatusNotModified || method == http.MethodHead {
+					if body, err := io.ReadAll(resp.Body); err != nil || len(body) != 0 {
+						t.Errorf("expected empty body, got %q, err %v", body, err)
+					}
+					return
+				}
+				reader, err := gzip.NewReader(resp.Body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer reader.Close()
+				body, err := io.ReadAll(reader)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if string(body) != data {
+					t.Error("gunzipped response differs from the zone data")
+				}
+			})
 		}
 	}
 

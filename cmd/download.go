@@ -34,17 +34,16 @@ func registerDownload(e *echo.Echo, origin string, current func() *zoneData) {
 		}
 
 		etag := `"` + origin + "-" + strconv.FormatInt(z.Serial, 10) + `"`
-		h.Set("ETag", etag)
+		// Gzip and identity share a serial but have different bytes.
+		h.Set("ETag", "W/"+etag)
 		h.Set("Surrogate-Control", "max-age=60, stale-while-revalidate=10, stale-if-error=43200")
 		if etagMatch(strings.Join(r.Header.Values("If-None-Match"), ","), etag) {
 			return c.NoContent(http.StatusNotModified)
 		}
 
 		h.Set("Content-Length", strconv.Itoa(len(z.Data)))
-		if r.Method == http.MethodHead {
-			h.Set("Content-Type", "application/json")
-			return c.NoContent(http.StatusOK)
-		}
+		// Let gzip select the same encoding for HEAD as for GET.
+		// net/http suppresses the HEAD body on the wire.
 		return c.Blob(http.StatusOK, "application/json", z.Data)
 	})
 }
