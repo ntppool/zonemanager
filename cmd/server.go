@@ -30,8 +30,8 @@ type ServerCmd struct {
 	HTTPPort       int           `name:"http-port" default:"8000" help:"Port for the zone download endpoint"`
 	HealthPort     int           `name:"health-port" default:"8080" help:"Port for health checks"`
 
-	DeploymentMode   string `name:"deployment-mode" env:"DEPLOYMENT_MODE" required:"" help:"Deployment environment: devel, test or prod. Download tokens must be issued by its API (API_HOST overrides the API's URL)"`
-	DownloadKeysFile string `name:"download-keys-file" env:"DOWNLOAD_KEYS_FILE" help:"PEM file with the public keys trusted for download tokens. Without keys, every download is refused"`
+	DeploymentMode   depenv.DeploymentEnvironment `name:"deployment-mode" env:"DEPLOYMENT_MODE" required:"" placeholder:"MODE" help:"Deployment environment: devel, test or prod. Download tokens must be issued by its API (API_HOST overrides the API's URL)"`
+	DownloadKeysFile string                       `name:"download-keys-file" env:"DOWNLOAD_KEYS_FILE" required:"" help:"PEM file with the public keys trusted for download tokens"`
 }
 
 // Validate is called by Kong after parsing.
@@ -47,33 +47,28 @@ func (c *ServerCmd) Validate() error {
 	if c.DemandInterval <= 0 {
 		return errors.New("--demand-interval must be positive")
 	}
-	_, err := c.deployment()
-	return err
-}
-
-// deployment returns the environment --deployment-mode names. An empty
-// value, which Kong accepts for a required flag, is an error too.
-func (c *ServerCmd) deployment() (depenv.DeploymentEnvironment, error) {
-	d := depenv.DeploymentEnvironmentFromString(c.DeploymentMode)
-	if d == depenv.DeployUndefined {
-		return d, fmt.Errorf("--deployment-mode must be devel, test or prod, not %q", c.DeploymentMode)
-	}
-	return d, nil
+	return nil
 }
 
 // downloadVerifier returns the verifier for tokens that the environment's
-// API issues for zone downloads.
+// API issues for zone downloads. Having no keys is an error.
 func (c *ServerCmd) downloadVerifier(ctx context.Context) (*downloadtoken.Verifier, error) {
-	d, err := c.deployment()
-	if err != nil {
-		return nil, err
-	}
-	issuer := d.APIHost()
-	return downloadtoken.New(ctx, downloadtoken.Config{
+	issuer := c.DeploymentMode.APIHost()
+	v, err := downloadtoken.New(ctx, downloadtoken.Config{
 		Issuer:   issuer,
 		Audience: issuer + downloadPrefix,
 		KeysFile: c.DownloadKeysFile,
 	})
+	if err != nil {
+		return nil, err
+	}
+	// New accepts a missing or empty file, and then refuses every token
+	// with this reason.
+	rejected, ok := errors.AsType[*downloadtoken.RejectedError](v.Verify("", time.Now()))
+	if ok && rejected.Reason == downloadtoken.ReasonNoKeys {
+		return nil, fmt.Errorf("no keys in --download-keys-file %q", c.DownloadKeysFile)
+	}
+	return v, nil
 }
 
 func (c *ServerCmd) Run(ctx context.Context) error {

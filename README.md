@@ -190,12 +190,13 @@ the check off. Still limit the ingress to Fastly, as a second barrier.
   `prod`. It picks the API whose tokens are accepted, for example
   `https://api.ntppool.dev` for `prod`. The server doesn't start without
   it. `API_HOST` overrides the API's URL, for local testing against
-  another API. If the server stops with an error about the issuer, check
-  `API_HOST`: it must be an http or https URL without a trailing slash,
-  `@`, `?` or `#`. The startup log shows the issuer in use.
-- `--download-keys-file` (`DOWNLOAD_KEYS_FILE`) is a file with the trusted
-  RSA public keys, one PEM `PUBLIC KEY` block after another. Tokens name
-  their key by the SHA-256 of its DER form:
+  another API. If the server stops with an error about the issuer, either
+  the mode is empty or `API_HOST` is wrong: it must be an http or https
+  URL without a trailing slash, `@`, `?` or `#`. The startup log shows
+  the issuer in use.
+- `--download-keys-file` (`DOWNLOAD_KEYS_FILE`, required) is a file
+  with the trusted RSA public keys, one PEM `PUBLIC KEY` block after
+  another. Tokens name their key by the SHA-256 of its DER form:
   `openssl pkey -pubin -outform DER < key.pem | sha256sum`.
 
 The key file is read at start and again every minute, so changing keys
@@ -203,11 +204,10 @@ needs no restart. The log lists each key that is added or removed.
 
 | The key file is | At start | While running |
 | --- | --- | --- |
-| unset, missing or empty | Every download is refused, with a warning | The same |
+| missing or empty | The server doesn't start | Every download is refused, with a warning |
 | not valid | The server doesn't start | It keeps the keys it had, logs an error and counts it |
 
-Without keys the server still builds zones and is ready. To stop trusting
-a key, remove it from the file; removing the file refuses every download.
+To stop trusting a key, remove it from the file.
 
 Metrics on `:9000/metrics` include `zonemanager_requests_total` and related
 Echo request metrics, along with `zonemanager_builds_total`
@@ -222,9 +222,9 @@ there are `auth_requests_total` (by `decision` and `reason`),
 is refused) and `download_token_key_reload_errors_total`. Health checks are on
 `:8080`: `/healthz` is always 200, and `/readyz` and `/startupz` are 200
 once a good build exists. Alert on a stale
-`zonemanager_last_success_timestamp_seconds`. Once an environment has
-keys, also alert when `download_token_keys` is 0. The server is still
-ready then, and Fastly passes its 401s on to clients instead of serving
+`zonemanager_last_success_timestamp_seconds`. Also alert when
+`download_token_keys` is 0. A server that loses its keys while running
+stays ready, and Fastly passes its 401s on to clients instead of serving
 a stale copy.
 
 ## Development

@@ -14,6 +14,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"go.ntppool.org/common/auth/authmetric"
 	"go.ntppool.org/common/auth/downloadtoken/downloadtokentest"
+	"go.ntppool.org/common/config/depenv"
 )
 
 const (
@@ -32,7 +33,7 @@ const (
 // signer's key.
 func testDownloadAuth(t *testing.T, signer *downloadtokentest.Signer) echo.MiddlewareFunc {
 	t.Helper()
-	return testVerifier(t, "devel", signer.PublicPEM()).Middleware(authmetric.NewRequests())
+	return testVerifier(t, depenv.DeployDevel, signer.PublicPEM()).Middleware(authmetric.NewRequests())
 }
 
 // bearer returns an Authorization value with a token for the devel server
@@ -276,7 +277,7 @@ func TestDownloadThroughEkko(t *testing.T) {
 	authorization := bearer(t, signer, time.Now())
 	reg := prometheus.NewRegistry()
 	ek, err := newDownloadServer(0, reg, testDownloadOrigin,
-		func() *zoneData { return z }, testVerifier(t, "devel", signer.PublicPEM()))
+		func() *zoneData { return z }, testVerifier(t, depenv.DeployDevel, signer.PublicPEM()))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -3,22 +3,24 @@ package cmd
 import (
 	"context"
 	"errors"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"go.ntppool.org/common/auth/downloadtoken"
 	"go.ntppool.org/common/auth/downloadtoken/downloadtokentest"
+	"go.ntppool.org/common/config/depenv"
 
 	"go.ntppool.org/zonemanager/demand"
 )
 
 var serverArgs = []string{
 	"server", "--demand-snapshot", "s.json", "--origin", "pool.ntp.dev",
-	"--ns", "ns1.example.com.", "--deployment-mode", "devel",
+	"--ns", "ns1.example.com.", "--download-keys-file", "trusted.pem",
+	"--deployment-mode", "devel",
 }
 
 func TestServerDefaults(t *testing.T) {
@@ -155,39 +157,42 @@ func TestServerDeploymentMode(t *testing.T) {
 	args := serverArgs[:len(serverArgs)-2]
 	t.Setenv("DEPLOYMENT_MODE", "") // restores the variable after the test
 	os.Unsetenv("DEPLOYMENT_MODE")
-
-	for _, tc := range []struct {
-		name string
-		args []string
-	}{
-		{"missing", nil},
-		{"empty", []string{"--deployment-mode="}},
-		{"staging", []string{"--deployment-mode", "staging"}},
-	} {
-		_, err := parseCLI(t, append(args[:len(args):len(args)], tc.args...)...)
-		if err == nil || !strings.Contains(err.Error(), "--deployment-mode") {
-			t.Errorf("%s: err = %v, want one mentioning --deployment-mode", tc.name, err)
-		}
-	}
-	for _, mode := range []string{"devel", "test", "prod"} {
-		if _, err := parseCLI(t, append(args[:len(args):len(args)], "--deployment-mode", mode)...); err != nil {
-			t.Errorf("%s: %v", mode, err)
-		}
-	}
-
-	t.Setenv("DEPLOYMENT_MODE", "")
 	if _, err := parseCLI(t, args...); err == nil || !strings.Contains(err.Error(), "--deployment-mode") {
-		t.Errorf("empty DEPLOYMENT_MODE: err = %v, want one mentioning --deployment-mode", err)
+		t.Errorf("missing: err = %v, want one mentioning --deployment-mode", err)
+	}
+	t.Setenv("DEPLOYMENT_MODE", "staging")
+	if _, err := parseCLI(t, args...); err == nil || !strings.Contains(err.Error(), "--deployment-mode") {
+		t.Errorf("staging: err = %v, want one mentioning --deployment-mode", err)
 	}
 	t.Setenv("DEPLOYMENT_MODE", "prod")
-	if got := parse(t, args...).Server.DeploymentMode; got != "prod" {
-		t.Errorf("mode from DEPLOYMENT_MODE = %q, want prod", got)
+	if got := parse(t, args...).Server.DeploymentMode; got != depenv.DeployProd {
+		t.Errorf("mode from DEPLOYMENT_MODE = %d, want prod", got)
+	}
+}
+
+// Kong and depenv accept an empty mode. It has no API, so there is no
+// issuer to trust.
+func TestDownloadVerifierEmptyMode(t *testing.T) {
+	t.Setenv("API_HOST", "")
+	t.Setenv("DEPLOYMENT_MODE", "")
+	s := parse(t, serverArgs[:len(serverArgs)-2]...).Server
+	s.DownloadKeysFile = writeKeys(t, downloadtokentest.NewSigner(t).PublicPEM())
+	if _, err := s.downloadVerifier(t.Context()); err == nil || !strings.Contains(err.Error(), "issuer") {
+		t.Errorf("err = %v, want one about the issuer", err)
 	}
 }
 
 func TestServerDownloadKeysFile(t *testing.T) {
+	args := slices.DeleteFunc(slices.Clone(serverArgs), func(arg string) bool {
+		return arg == "--download-keys-file" || arg == "trusted.pem"
+	})
+	t.Setenv("DOWNLOAD_KEYS_FILE", "") // restores the variable after the test
+	os.Unsetenv("DOWNLOAD_KEYS_FILE")
+	if _, err := parseCLI(t, args...); err == nil || !strings.Contains(err.Error(), "--download-keys-file") {
+		t.Errorf("missing: err = %v, want one mentioning --download-keys-file", err)
+	}
 	t.Setenv("DOWNLOAD_KEYS_FILE", "trusted.pem")
-	if got := parse(t, serverArgs...).Server.DownloadKeysFile; got != "trusted.pem" {
+	if got := parse(t, args...).Server.DownloadKeysFile; got != "trusted.pem" {
 		t.Errorf("key file from DOWNLOAD_KEYS_FILE = %q, want trusted.pem", got)
 	}
 }
@@ -204,7 +209,7 @@ func writeKeys(t *testing.T, keys []byte) string {
 
 // testVerifier returns the verifier of a server in mode that trusts keys,
 // without an API_HOST.
-func testVerifier(t *testing.T, mode string, keys []byte) *downloadtoken.Verifier {
+func testVerifier(t *testing.T, mode depenv.DeploymentEnvironment, keys []byte) *downloadtoken.Verifier {
 	t.Helper()
 	t.Setenv("API_HOST", "")
 	c := &ServerCmd{DeploymentMode: mode, DownloadKeysFile: writeKeys(t, keys)}
@@ -234,10 +239,10 @@ func TestDownloadVerifier(t *testing.T) {
 	token := func(issuer string) string {
 		return signer.Token(t, issuer, issuer+"/downloads/v1/geodns/", now, now.Add(time.Hour))
 	}
-	issuers := map[string]string{
-		"devel": "https://dev-api.ntppool.dev",
-		"test":  "https://beta-api.ntppool.dev",
-		"prod":  "https://api.ntppool.dev",
+	issuers := map[depenv.DeploymentEnvironment]string{
+		depenv.DeployDevel: "https://dev-api.ntppool.dev",
+		depenv.DeployTest:  "https://beta-api.ntppool.dev",
+		depenv.DeployProd:  "https://api.ntppool.dev",
 	}
 	for mode := range issuers {
 		v := testVerifier(t, mode, signer.PublicPEM())
@@ -254,7 +259,7 @@ func TestDownloadVerifier(t *testing.T) {
 
 	t.Run("API_HOST", func(t *testing.T) {
 		t.Setenv("API_HOST", "http://localhost:8080")
-		c := &ServerCmd{DeploymentMode: "devel", DownloadKeysFile: writeKeys(t, signer.PublicPEM())}
+		c := &ServerCmd{DeploymentMode: depenv.DeployDevel, DownloadKeysFile: writeKeys(t, signer.PublicPEM())}
 		v, err := c.downloadVerifier(t.Context())
 		if err != nil {
 			t.Fatal(err)
@@ -262,37 +267,22 @@ func TestDownloadVerifier(t *testing.T) {
 		if got := rejection(t, v.Verify(token("http://localhost:8080"), now)); got != "" {
 			t.Errorf("API_HOST token refused for %q", got)
 		}
-		if got := rejection(t, v.Verify(token(issuers["devel"]), now)); got != downloadtoken.ReasonIssuer {
+		if got := rejection(t, v.Verify(token(issuers[depenv.DeployDevel]), now)); got != downloadtoken.ReasonIssuer {
 			t.Errorf("devel token refused for %q, want %q", got, downloadtoken.ReasonIssuer)
 		}
 	})
 }
 
-// API_HOST would otherwise give an undefined mode a working issuer.
-func TestDownloadVerifierUndefinedMode(t *testing.T) {
-	t.Setenv("API_HOST", "http://localhost:8080")
-	for _, mode := range []string{"", "staging"} {
-		c := &ServerCmd{DeploymentMode: mode}
-		if _, err := c.downloadVerifier(t.Context()); err == nil || !strings.Contains(err.Error(), "--deployment-mode") {
-			t.Errorf("mode %q: err = %v, want one mentioning --deployment-mode", mode, err)
-		}
-	}
-}
-
-func TestDownloadVerifierKeys(t *testing.T) {
+func TestDownloadVerifierNeedsKeys(t *testing.T) {
 	t.Setenv("API_HOST", "")
 	for name, path := range map[string]string{
 		"unset":   "",
 		"missing": filepath.Join(t.TempDir(), "trusted.pem"),
+		"empty":   writeKeys(t, nil),
 	} {
-		c := &ServerCmd{DeploymentMode: "devel", DownloadKeysFile: path}
-		v, err := c.downloadVerifier(t.Context())
-		if err != nil {
-			t.Fatalf("%s: %v", name, err)
-		}
-		r := httptest.NewRequest("GET", testDownloadPath, nil)
-		if got := rejection(t, v.VerifyRequest(r, time.Now())); got != downloadtoken.ReasonNoKeys {
-			t.Errorf("%s: refused for %q, want %q", name, got, downloadtoken.ReasonNoKeys)
+		c := &ServerCmd{DeploymentMode: depenv.DeployDevel, DownloadKeysFile: path}
+		if _, err := c.downloadVerifier(t.Context()); err == nil || !strings.Contains(err.Error(), "--download-keys-file") {
+			t.Errorf("%s: err = %v, want one mentioning --download-keys-file", name, err)
 		}
 	}
 }
