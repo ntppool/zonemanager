@@ -171,6 +171,7 @@ func TestBuildRejectsSharedZoneDemandBeforeStatic(t *testing.T) {
 	check("build", cli.Build.Run(context.Background()))
 
 	cli = parse(t, "server", "--demand-snapshot", "s.json", "--origin", "example.org",
-		"--out-dir", "out", "--ns", "ns1.example.org.", "--static", missing, "--shared-zone-demand", "2")
+		"--out-dir", "out", "--ns", "ns1.example.org.", "--static", missing, "--shared-zone-demand", "2",
+		"--deployment-mode", "devel")
 	check("server", cli.Server.Run(context.Background()))
 }

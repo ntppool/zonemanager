@@ -157,7 +157,8 @@ zonemanager server --demand-snapshot demand.json \
     --origin pool.ntp.dev --ns ns1.example.org. --ns ns2.example.org. \
     --out-dir /var/lib/geodns/dns \
     --interval 3m --demand-interval 1h --metrics-port 9000 --health-port 8080 \
-    --http-port 8000
+    --http-port 8000 \
+    --deployment-mode devel --download-keys-file /etc/zonemanager/trusted.pem
 ```
 
 The download listener runs on `--http-port` (default 8000). It serves the
@@ -167,8 +168,12 @@ successful build stays available. When `--out-dir` is set, the file write
 must succeed before a new build is served over HTTP. If the first file
 write fails, downloads and readiness return 503 until a build succeeds.
 
+The token check comes before everything else in this table. Without a
+valid token, every path and method under `/downloads/` gets the 401.
+
 | Request | Response |
 | --- | --- |
+| Any request under `/downloads/` without a valid token | 401 with `WWW-Authenticate: Bearer` and `Cache-Control: no-store` |
 | GET or HEAD after a successful build | 200 with the zone JSON for GET |
 | GET or HEAD with a matching `If-None-Match` | 304 |
 | Request with a query string | 400 |
@@ -176,8 +181,33 @@ write fails, downloads and readiness return 503 until a build succeeds.
 | Other method on the zone path | 405 with `Allow: GET, HEAD` |
 | GET or HEAD before the first successful build | 503 |
 
-The listener accepts requests without checking the Bearer token. Limit
-ingress to Fastly until the shared token verifier is available.
+**Download tokens.** Each download needs a token from the environment's
+API in `Authorization: Bearer <token>`. The rules are the ones Fastly
+applies, in `go.ntppool.org/common/auth/downloadtoken`. No setting turns
+the check off. Still limit the ingress to Fastly, as a second barrier.
+
+- `--deployment-mode` (`DEPLOYMENT_MODE`, required) is `devel`, `test` or
+  `prod`. It picks the API whose tokens are accepted, for example
+  `https://api.ntppool.dev` for `prod`. The server doesn't start without
+  it. `API_HOST` overrides the API's URL, for local testing against
+  another API. If the server stops with an error about the issuer, check
+  `API_HOST`: it must be an http or https URL without a trailing slash,
+  `@`, `?` or `#`. The startup log shows the issuer in use.
+- `--download-keys-file` (`DOWNLOAD_KEYS_FILE`) is a file with the trusted
+  RSA public keys, one PEM `PUBLIC KEY` block after another. Tokens name
+  their key by the SHA-256 of its DER form:
+  `openssl pkey -pubin -outform DER < key.pem | sha256sum`.
+
+The key file is read at start and again every minute, so changing keys
+needs no restart. The log lists each key that is added or removed.
+
+| The key file is | At start | While running |
+| --- | --- | --- |
+| unset, missing or empty | Every download is refused, with a warning | The same |
+| not valid | The server doesn't start | It keeps the keys it had, logs an error and counts it |
+
+Without keys the server still builds zones and is ready. To stop trusting
+a key, remove it from the file; removing the file refuses every download.
 
 Metrics on `:9000/metrics` include `zonemanager_requests_total` and related
 Echo request metrics, along with `zonemanager_builds_total`
@@ -186,7 +216,10 @@ Echo request metrics, along with `zonemanager_builds_total`
 `zonemanager_zone_file_bytes`, `zonemanager_demand_from_snapshot`,
 `zonemanager_demand_fetched_timestamp_seconds`, and
 `zonemanager_servers`, `zonemanager_zones` and
-`zonemanager_zones_unsatisfied` (by `ip_version`). Health checks are on
+`zonemanager_zones_unsatisfied` (by `ip_version`). For the token check
+there are `auth_requests_total` (by `decision` and `reason`),
+`download_token_keys` (the number of trusted keys; with 0, every download
+is refused) and `download_token_key_reload_errors_total`. Health checks are on
 `:8080`: `/healthz` is always 200, and `/readyz` and `/startupz` are 200
 once a good build exists. Alert on a stale
 `zonemanager_last_success_timestamp_seconds`.

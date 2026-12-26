@@ -6,12 +6,36 @@ import (
 	"strings"
 
 	"github.com/labstack/echo/v5"
+	"github.com/prometheus/client_golang/prometheus"
+	"go.ntppool.org/common/auth/authmetric"
+	"go.ntppool.org/common/auth/downloadtoken"
+	"go.ntppool.org/common/ekko"
 )
 
 const downloadPrefix = "/downloads/v1/geodns/"
 
-// registerDownload serves the last successful build for origin.
-func registerDownload(e *echo.Echo, origin string, current func() *zoneData) {
+// newDownloadServer returns the HTTP server for zone downloads. It lets in
+// only the requests verifier accepts, and registers its metrics and the
+// token check's on reg.
+func newDownloadServer(port int, reg *prometheus.Registry, origin string,
+	current func() *zoneData, verifier *downloadtoken.Verifier,
+) (*ekko.Ekko, error) {
+	authRequests := authmetric.NewRequests()
+	reg.MustRegister(verifier, authRequests)
+	return ekko.New("zonemanager",
+		ekko.WithPort(port),
+		ekko.WithPrometheus(reg),
+		ekko.WithEchoSetup(func(e *echo.Echo) error {
+			registerDownload(e, origin, current, verifier.Middleware(authRequests))
+			return nil
+		}),
+	)
+}
+
+// registerDownload serves the last successful build for origin. auth runs
+// first for every path and method under /downloads/, so a refused request
+// learns nothing about the zone.
+func registerDownload(e *echo.Echo, origin string, current func() *zoneData, auth echo.MiddlewareFunc) {
 	path := downloadPrefix + origin + ".json"
 	e.Any("/downloads/*", func(c *echo.Context) error {
 		r := c.Request()
@@ -45,7 +69,7 @@ func registerDownload(e *echo.Echo, origin string, current func() *zoneData) {
 		// Let gzip select the same encoding for HEAD as for GET.
 		// net/http suppresses the HEAD body on the wire.
 		return c.Blob(http.StatusOK, "application/json", z.Data)
-	})
+	}, auth)
 }
 
 // etagMatch compares If-None-Match values to a strong, quoted tag.

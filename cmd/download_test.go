@@ -3,14 +3,17 @@ package cmd
 import (
 	"compress/gzip"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/labstack/echo/v5"
 	"github.com/prometheus/client_golang/prometheus"
-	"go.ntppool.org/common/ekko"
+	"go.ntppool.org/common/auth/authmetric"
+	"go.ntppool.org/common/auth/downloadtoken/downloadtokentest"
 )
 
 const (
@@ -19,7 +22,25 @@ const (
 	testDownloadBody   = `{"serial":1800000000}`
 	testDownloadETag   = `"pool.ntp.dev-1800000000"`
 	testSurrogate      = "max-age=60, stale-while-revalidate=10, stale-if-error=43200"
+
+	// What --deployment-mode devel gives.
+	testDownloadIssuer   = "https://dev-api.ntppool.dev"
+	testDownloadAudience = testDownloadIssuer + "/downloads/v1/geodns/"
 )
+
+// testDownloadAuth returns the middleware of a devel server that trusts
+// signer's key.
+func testDownloadAuth(t *testing.T, signer *downloadtokentest.Signer) echo.MiddlewareFunc {
+	t.Helper()
+	return testVerifier(t, "devel", signer.PublicPEM()).Middleware(authmetric.NewRequests())
+}
+
+// bearer returns an Authorization value with a token for the devel server
+// that was issued at iat and is valid for an hour.
+func bearer(t *testing.T, signer *downloadtokentest.Signer, iat time.Time) string {
+	t.Helper()
+	return "Bearer " + signer.Token(t, testDownloadIssuer, testDownloadAudience, iat, iat.Add(time.Hour))
+}
 
 // Use a real HTTP server so net/http applies HEAD response semantics.
 func downloadRequest(t *testing.T, server *httptest.Server, method, target string, headers map[string]string) *http.Response {
@@ -40,6 +61,9 @@ func downloadRequest(t *testing.T, server *httptest.Server, method, target strin
 }
 
 func TestDownload(t *testing.T) {
+	signer := downloadtokentest.NewSigner(t)
+	auth := testDownloadAuth(t, signer)
+	authorization := bearer(t, signer, time.Now())
 	for _, tc := range []struct {
 		name, method, target string
 		headers              map[string]string
@@ -58,7 +82,6 @@ func TestDownload(t *testing.T) {
 		{name: "unquoted tag", headers: map[string]string{"If-None-Match": "pool.ntp.dev-1800000000"}, status: 200},
 		{name: "missing weak tag", headers: map[string]string{"If-None-Match": "W/"}, status: 200},
 		{name: "range ignored", headers: map[string]string{"Range": "bytes=0-3", "If-Range": testDownloadETag}, status: 200},
-		{name: "authorization ignored", headers: map[string]string{"Authorization": "Bearer x"}, status: 200},
 		{name: "query", target: testDownloadPath + "?x=1", status: 400},
 		{name: "bare query", target: testDownloadPath + "?", status: 400},
 		{name: "other zone", target: "/downloads/v1/geodns/other.ntp.dev.json", status: 404},
@@ -76,14 +99,16 @@ func TestDownload(t *testing.T) {
 				z = nil
 			}
 			e := echo.New()
-			registerDownload(e, testDownloadOrigin, func() *zoneData { return z })
+			registerDownload(e, testDownloadOrigin, func() *zoneData { return z }, auth)
 			target := tc.target
 			if target == "" {
 				target = testDownloadPath
 			}
 			server := httptest.NewServer(e)
 			defer server.Close()
-			resp := downloadRequest(t, server, tc.method, target, tc.headers)
+			headers := map[string]string{"Authorization": authorization}
+			maps.Copy(headers, tc.headers)
+			resp := downloadRequest(t, server, tc.method, target, headers)
 			checkDownloadCache(t, resp, tc.status)
 
 			wantHeaders := map[string]string{"Content-Range": ""}
@@ -135,11 +160,84 @@ func checkDownloadCache(t *testing.T, resp *http.Response, status int) {
 	}
 }
 
+func TestDownloadRequiresToken(t *testing.T) {
+	signer := downloadtokentest.NewSigner(t)
+	auth := testDownloadAuth(t, signer)
+	credentials := []struct{ name, authorization string }{
+		{"no token", ""},
+		{"bad token", "Bearer x"},
+		{"expired token", bearer(t, signer, time.Now().Add(-2*time.Hour))},
+	}
+
+	for _, tc := range []struct {
+		name, method, target string
+		ifNoneMatch          string
+		unavailable          bool
+	}{
+		{name: "get"},
+		{name: "head", method: http.MethodHead},
+		{name: "matching tag", ifNoneMatch: testDownloadETag},
+		{name: "before first build", unavailable: true},
+		{name: "query", target: testDownloadPath + "?x=1"},
+		{name: "other file", target: "/downloads/v1/geodns/other.ntp.dev.json"},
+		{name: "other directory", target: "/downloads/"},
+		{name: "post", method: http.MethodPost},
+		{name: "unknown method", method: "BREW"},
+	} {
+		z := &zoneData{Data: []byte(testDownloadBody), Serial: 1800000000}
+		if tc.unavailable {
+			z = nil
+		}
+		e := echo.New()
+		registerDownload(e, testDownloadOrigin, func() *zoneData { return z }, auth)
+		server := httptest.NewServer(e)
+		defer server.Close()
+		target := tc.target
+		if target == "" {
+			target = testDownloadPath
+		}
+		for _, cred := range credentials {
+			t.Run(tc.name+"/"+cred.name, func(t *testing.T) {
+				headers := map[string]string{}
+				if cred.authorization != "" {
+					headers["Authorization"] = cred.authorization
+				}
+				if tc.ifNoneMatch != "" {
+					headers["If-None-Match"] = tc.ifNoneMatch
+				}
+				checkUnauthorized(t, downloadRequest(t, server, tc.method, target, headers))
+			})
+		}
+	}
+}
+
+// checkUnauthorized checks that resp is the bare 401: these headers, none
+// that describe the zone or the reason, and no body.
+func checkUnauthorized(t *testing.T, resp *http.Response) {
+	t.Helper()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401", resp.StatusCode)
+	}
+	for name, want := range map[string]string{
+		"WWW-Authenticate": "Bearer", "Cache-Control": "no-store",
+		"Allow": "", "Content-Encoding": "", "Content-Type": "", "ETag": "", "Surrogate-Control": "",
+	} {
+		if got := strings.Join(resp.Header.Values(name), ","); got != want {
+			t.Errorf("%s = %q, want %q", name, got, want)
+		}
+	}
+	if body, err := io.ReadAll(resp.Body); err != nil || len(body) != 0 {
+		t.Errorf("expected empty body, got %q, err %v", body, err)
+	}
+}
+
 func TestDownloadRepeatedIfNoneMatch(t *testing.T) {
+	signer := downloadtokentest.NewSigner(t)
 	e := echo.New()
 	z := &zoneData{Data: []byte(testDownloadBody), Serial: 1800000000}
-	registerDownload(e, testDownloadOrigin, func() *zoneData { return z })
+	registerDownload(e, testDownloadOrigin, func() *zoneData { return z }, testDownloadAuth(t, signer))
 	r := httptest.NewRequest(http.MethodGet, testDownloadPath, nil)
+	r.Header.Set("Authorization", bearer(t, signer, time.Now()))
 	r.Header.Add("If-None-Match", `"other"`)
 	r.Header.Add("If-None-Match", testDownloadETag)
 	rec := httptest.NewRecorder()
@@ -174,12 +272,11 @@ func TestEtagMatch(t *testing.T) {
 func TestDownloadThroughEkko(t *testing.T) {
 	data := strings.Repeat(" ", 2048) + testDownloadBody
 	z := &zoneData{Data: []byte(data), Serial: 1800000000}
+	signer := downloadtokentest.NewSigner(t)
+	authorization := bearer(t, signer, time.Now())
 	reg := prometheus.NewRegistry()
-	ek, err := ekko.New("zonemanager", ekko.WithPrometheus(reg),
-		ekko.WithEchoSetup(func(e *echo.Echo) error {
-			registerDownload(e, testDownloadOrigin, func() *zoneData { return z })
-			return nil
-		}))
+	ek, err := newDownloadServer(0, reg, testDownloadOrigin,
+		func() *zoneData { return z }, testVerifier(t, "devel", signer.PublicPEM()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -193,7 +290,7 @@ func TestDownloadThroughEkko(t *testing.T) {
 	for _, method := range []string{http.MethodGet, http.MethodHead} {
 		for _, status := range []int{http.StatusOK, http.StatusNotModified} {
 			t.Run(method+" "+http.StatusText(status), func(t *testing.T) {
-				headers := map[string]string{"Accept-Encoding": "gzip"}
+				headers := map[string]string{"Accept-Encoding": "gzip", "Authorization": authorization}
 				if status == http.StatusNotModified {
 					headers["If-None-Match"] = "W/" + testDownloadETag
 				}
@@ -233,14 +330,25 @@ func TestDownloadThroughEkko(t *testing.T) {
 		}
 	}
 
+	t.Run("no token", func(t *testing.T) {
+		checkUnauthorized(t, downloadRequest(t, server, http.MethodGet, testDownloadPath,
+			map[string]string{"Accept-Encoding": "gzip"}))
+	})
+
 	families, err := reg.Gather()
 	if err != nil {
 		t.Fatal(err)
 	}
+	registered := map[string]bool{}
 	for _, family := range families {
-		if family.GetName() == "zonemanager_requests_total" {
-			return
+		registered[family.GetName()] = true
+	}
+	for _, name := range []string{
+		"zonemanager_requests_total", "auth_requests_total",
+		"download_token_keys", "download_token_key_reload_errors_total",
+	} {
+		if !registered[name] {
+			t.Errorf("%s is missing from the registry", name)
 		}
 	}
-	t.Error("zonemanager_requests_total is missing from the registry")
 }
