@@ -222,7 +222,10 @@ there are `auth_requests_total` (by `decision` and `reason`),
 is refused) and `download_token_key_reload_errors_total`. Health checks are on
 `:8080`: `/healthz` is always 200, and `/readyz` and `/startupz` are 200
 once a good build exists. Alert on a stale
-`zonemanager_last_success_timestamp_seconds`.
+`zonemanager_last_success_timestamp_seconds`. Once an environment has
+keys, also alert when `download_token_keys` is 0. The server is still
+ready then, and Fastly passes its 401s on to clients instead of serving
+a stale copy.
 
 ## Development
 
