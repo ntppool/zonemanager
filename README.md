@@ -2,12 +2,13 @@
 
 zonemanager will build the zone data that GeoDNS serves for the NTP
 Pool. It's meant to take over the zone building that happens today
-between the [api](https://gitea.develooper.com/ntppool/api) and the ntppool
-website, and to change how servers get assigned to zones: by capacity
-and demand instead of plain zone membership.
+between the api and the ntppool website, and to change how servers get
+assigned to zones: by capacity and demand instead of plain zone
+membership. [How the NTP Pool works](https://docs.ntppool.dev/how-the-pool-works)
+explains the current system and the new one.
 
-This is early work in progress. `analyze` and `build` exist; they haven't
-been run against production data yet.
+This is work in progress. It builds zones from production data for
+testing, but they aren't published in DNS yet.
 
 ## How zones are built today
 
@@ -42,8 +43,7 @@ The JSON has `serial` (the current Unix time), `ttl`, `data` and
 
 ## Plans
 
-[NOTES.md](NOTES.md) has the earlier design notes, and the design spec
-and implementation plan are in the ntppool-plans repository. In short:
+[NOTES.md](NOTES.md) has the earlier design notes. In short:
 
 **Names.** The existing `pool.ntp.org` names keep working through a
 DNAME to `pool.classic.ntp.dev`, which starts out with the zones from
@@ -61,7 +61,9 @@ country zone, zonemanager will size each zone by demand:
 - Limits on how much of a country's capacity can come from one place:
   15% per server, 20% per account and 40% per ASN.
 - Zones that are still short get filled, most underserved first, from
-  servers with capacity left over in nearby countries.
+  servers with capacity left over in other countries: first on the same
+  continent, then in the rest of the world. Preferring nearby countries
+  is planned for later.
 
 The builder will make a few variations: all servers, a "filtered" set,
 and the legacy numbered zones. Vendor zones will alias to the right
